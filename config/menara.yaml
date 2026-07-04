@@ -1,0 +1,39 @@
+# menara ground control station — runtime settings.
+# Values here are defaults/seed values. Anything the operator changes from the
+# dashboard (server_url, camera_rtsp_url, poll rates) is persisted back to the
+# user config copy under ~/.config/menara/menara.yaml, which overrides this file.
+
+# ROS namespace of the target vehicle. mavros topics live under /{prefix}/mavros/*
+prefix: plane1
+
+# Our team number (used to filter ourselves out of the combined-telemetry list).
+team_number: 1
+
+# Web server the dashboard is served on.
+host: 0.0.0.0
+port: 8000
+
+# Competition (referee) server. Changeable at runtime from the Server panel.
+server_url: http://localhost:3000
+
+# Per-feed poll intervals against the competition server, in seconds.
+poll:
+  jamming: 3.0
+  qr: 3.0
+  telemetry: 2.0
+  servertime: 5.0
+
+# Live camera. go2rtc on the mini PC ingests this RTSP URL and serves WebRTC.
+# go2rtc_url is the base URL of the go2rtc API/stream server (on the plane host).
+camera:
+  rtsp_url: ""
+  go2rtc_url: http://localhost:1984
+  stream_name: cam
+
+# Plane host on the ZeroTier overlay (for link monitoring + go2rtc/WebRTC).
+# Empty => bench mode (everything local, no remote link monitoring).
+plane_host: ""
+
+# Map tile cache.
+tiles:
+  cache_dir: ""   # empty => ~/.cache/menara/tiles

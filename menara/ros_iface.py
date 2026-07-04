@@ -1,0 +1,576 @@
+"""ROS-side interface for menara.
+
+MenaraNode subscribes to the mavros telemetry topics, keeps the latest sample of
+each, and exposes a single curated `status()` snapshot — the "only what the GCS
+needs" surface. A wall timer pushes that snapshot to the web layer at ~5 Hz;
+status text and (later) action feedback are pushed immediately as events.
+
+Everything the browser touches goes through the curated snapshot / event stream,
+never raw ROS messages. Service clients and action clients are added in later
+steps; the node is structured so they slot in here.
+"""
+from __future__ import annotations
+
+import math
+import threading
+import time
+from typing import Any, Callable, Optional
+
+import rclpy
+from rclpy.action import ActionClient
+from rclpy.callback_groups import ReentrantCallbackGroup
+from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data, QoSProfile, QoSDurabilityPolicy, QoSReliabilityPolicy
+
+from std_msgs.msg import Float64
+from sensor_msgs.msg import NavSatFix, BatteryState
+from geographic_msgs.msg import GeoPoint, GeoPath
+from mavros_msgs.msg import State, VfrHud, StatusText, HomePosition, WaypointList, Waypoint
+from mavros_msgs.srv import (WaypointPull, WaypointPush, WaypointClear, WaypointSetCurrent,
+                             CommandBool, SetMode, CommandTOL, CommandInt, CommandLong)
+
+from biti.action import Command
+from gece_es.action import StartChase, StartKamikaze
+from action_msgs.srv import CancelGoal
+
+from menara import missions
+
+EventSink = Callable[[dict], None]
+
+# Names the behavior/chase servers register under (verified with `ros2 action
+# list`). execute_behavior/start_chase are global; the others are wired but may
+# be absent until their servers launch (handled gracefully).
+ACTION_BEHAVIOR = "execute_behavior"
+ACTION_CHASE = "start_chase"
+ACTION_KAMIKAZE = "start_kamikaze"
+
+# Latched (transient-local) QoS: mavros publishes the mission list this way so a
+# late subscriber still receives the current waypoints.
+_LATCHED = QoSProfile(depth=1)
+_LATCHED.durability = QoSDurabilityPolicy.TRANSIENT_LOCAL
+_LATCHED.reliability = QoSReliabilityPolicy.RELIABLE
+
+# action_msgs/GoalStatus terminal codes.
+_GOAL_STATUS = {2: "executing", 4: "succeeded", 5: "canceled", 6: "aborted"}
+
+# Severity threshold (MAV_SEVERITY): <=4 is warning/error/critical/alert/emergency.
+_STATUSTEXT_LABELS = {
+    0: "emergency", 1: "alert", 2: "critical", 3: "error",
+    4: "warning", 5: "notice", 6: "info", 7: "debug",
+}
+
+
+class MenaraNode(Node):
+    def __init__(self, config, event_sink: Optional[EventSink] = None):
+        super().__init__("menara")
+        self.cfg = config
+        self._event_sink = event_sink
+        self._lock = threading.Lock()
+
+        # Latest samples, keyed by short name. None until first message.
+        self._state: Optional[State] = None
+        self._navsat: Optional[NavSatFix] = None
+        self._rel_alt: Optional[float] = None
+        self._heading: Optional[float] = None
+        self._vfr: Optional[VfrHud] = None
+        self._battery: Optional[BatteryState] = None
+        self._home: Optional[HomePosition] = None
+        self._waypoints: Optional[WaypointList] = None
+        self._last_telemetry_stamp: float = 0.0
+
+        ns = config.mavros_ns
+        self.create_subscription(State, f"{ns}/state", self._on_state, 10)
+        self.create_subscription(NavSatFix, f"{ns}/global_position/global",
+                                 self._on_navsat, qos_profile_sensor_data)
+        self.create_subscription(Float64, f"{ns}/global_position/rel_alt",
+                                 self._on_rel_alt, qos_profile_sensor_data)
+        self.create_subscription(Float64, f"{ns}/global_position/compass_hdg",
+                                 self._on_heading, qos_profile_sensor_data)
+        self.create_subscription(VfrHud, f"{ns}/vfr_hud",
+                                 self._on_vfr, qos_profile_sensor_data)
+        self.create_subscription(BatteryState, f"{ns}/battery",
+                                 self._on_battery, qos_profile_sensor_data)
+        self.create_subscription(HomePosition, f"{ns}/home_position/home",
+                                 self._on_home, qos_profile_sensor_data)
+        self.create_subscription(StatusText, f"{ns}/statustext/recv",
+                                 self._on_statustext, qos_profile_sensor_data)
+        self.create_subscription(WaypointList, f"{ns}/mission/waypoints",
+                                 self._on_waypoints, _LATCHED)
+        # The chase node's Dubins jamming-avoidance path, in lat/lon, so the map
+        # can draw where the plane is planning to fly around jamming zones. Topic
+        # is global (no namespace), like the chase node's /chase/planned_path.
+        self.create_subscription(GeoPath, "/chase/planned_path_geo",
+                                 self._on_planned_path, 10)
+
+        # Service clients. A reentrant group lets a service response be handled
+        # while other callbacks run, so blocking calls from the API thread don't
+        # deadlock the executor.
+        self._svc_group = ReentrantCallbackGroup()
+        self.cli_pull = self.create_client(WaypointPull, f"{ns}/mission/pull",
+                                           callback_group=self._svc_group)
+        self.cli_push = self.create_client(WaypointPush, f"{ns}/mission/push",
+                                           callback_group=self._svc_group)
+        self.cli_clear = self.create_client(WaypointClear, f"{ns}/mission/clear",
+                                            callback_group=self._svc_group)
+        self.cli_set_current = self.create_client(WaypointSetCurrent, f"{ns}/mission/set_current",
+                                                  callback_group=self._svc_group)
+        # Command / mode services live at the bare vehicle namespace.
+        self.cli_arming = self.create_client(CommandBool, f"{ns}/cmd/arming",
+                                             callback_group=self._svc_group)
+        self.cli_set_mode = self.create_client(SetMode, f"{ns}/set_mode",
+                                               callback_group=self._svc_group)
+        self.cli_takeoff = self.create_client(CommandTOL, f"{ns}/cmd/takeoff",
+                                              callback_group=self._svc_group)
+        self.cli_land = self.create_client(CommandTOL, f"{ns}/cmd/land",
+                                           callback_group=self._svc_group)
+        # "Fly here": MAV_CMD_DO_REPOSITION via COMMAND_INT (ArduPilot guided goto).
+        self.cli_command_int = self.create_client(CommandInt, f"{ns}/cmd/command_int",
+                                                  callback_group=self._svc_group)
+        # COMMAND_LONG, used for MAV_CMD_DO_CHANGE_SPEED (throttle-% speed control).
+        self.cli_command = self.create_client(CommandLong, f"{ns}/cmd/command",
+                                              callback_group=self._svc_group)
+
+        # Action clients (behavior / chase / navigate / kamikaze).
+        self._act_group = ReentrantCallbackGroup()
+        self.act_behavior = ActionClient(self, Command, ACTION_BEHAVIOR, callback_group=self._act_group)
+        self.act_chase = ActionClient(self, StartChase, ACTION_CHASE, callback_group=self._act_group)
+        self.act_kamikaze = ActionClient(self, StartKamikaze, ACTION_KAMIKAZE, callback_group=self._act_group)
+        # Direct clients to each action server's cancel service. The Cancel button
+        # uses these to cancel ALL goals on a server even when this backend holds
+        # no handle for the goal — e.g. the backend was restarted mid-chase, or a
+        # behavior tree (Fighter) issued start_chase itself. Without this, cancel
+        # only stops goals this process started and tracked.
+        self._cancel_clients = {
+            name: self.create_client(CancelGoal, f"{name}/_action/cancel_goal",
+                                     callback_group=self._act_group)
+            for name in (ACTION_BEHAVIOR, ACTION_CHASE, ACTION_KAMIKAZE)
+        }
+        # Actions tracked per name so independent servers (a running behavior +
+        # a chase goal) coexist instead of blocking each other.
+        self._action_lock = threading.Lock()
+        self._actions: dict[str, dict] = {}
+
+        # ~5 Hz telemetry push to the web layer.
+        self.create_timer(0.2, self._push_telemetry)
+        self.get_logger().info(f"menara node up; watching mavros namespace {ns}")
+
+    def _call(self, client, req, timeout: float):
+        """Call a service and block the *calling* thread until the response
+        arrives (the executor thread completes the future). Raises TimeoutError
+        on unavailability or timeout — the API layer maps that to HTTP 504."""
+        if not client.wait_for_service(timeout_sec=1.0):
+            raise TimeoutError(f"service {client.srv_name} unavailable")
+        future = client.call_async(req)
+        done = threading.Event()
+        future.add_done_callback(lambda _f: done.set())
+        if not done.wait(timeout):
+            raise TimeoutError(f"service {client.srv_name} timed out after {timeout}s")
+        return future.result()
+
+    # --- mission service wrappers ---
+    def mission_json(self) -> dict:
+        with self._lock:
+            wps = self._waypoints
+        if wps is None:
+            return {"current_seq": 0, "waypoints": []}
+        return {
+            "current_seq": int(wps.current_seq),
+            "waypoints": [missions.wp_to_dict(w) for w in wps.waypoints],
+        }
+
+    def mission_pull(self, timeout: float = 8.0) -> dict:
+        res = self._call(self.cli_pull, WaypointPull.Request(), timeout)
+        return {"success": bool(res.success), "wp_received": int(res.wp_received)}
+
+    def mission_push(self, waypoints: list, start_index: int = 0, timeout: float = 10.0) -> dict:
+        req = WaypointPush.Request()
+        req.start_index = int(start_index)
+        req.waypoints = [missions.dict_to_wp(Waypoint, d) for d in waypoints]
+        res = self._call(self.cli_push, req, timeout)
+        return {"success": bool(res.success), "wp_transfered": int(res.wp_transfered)}
+
+    def mission_clear(self, timeout: float = 5.0) -> dict:
+        res = self._call(self.cli_clear, WaypointClear.Request(), timeout)
+        return {"success": bool(res.success)}
+
+    def mission_set_current(self, seq: int, timeout: float = 5.0) -> dict:
+        req = WaypointSetCurrent.Request()
+        req.wp_seq = int(seq)
+        res = self._call(self.cli_set_current, req, timeout)
+        return {"success": bool(res.success)}
+
+    # --- vehicle command / mode wrappers ---
+    def set_arming(self, arm: bool, timeout: float = 5.0) -> dict:
+        req = CommandBool.Request()
+        req.value = bool(arm)
+        res = self._call(self.cli_arming, req, timeout)
+        return {"success": bool(res.success), "result": int(res.result)}
+
+    def set_mode(self, mode: str, timeout: float = 5.0) -> dict:
+        req = SetMode.Request()
+        req.base_mode = 0
+        req.custom_mode = str(mode)  # ArduPilot mode name, e.g. GUIDED, AUTO, RTL
+        res = self._call(self.cli_set_mode, req, timeout)
+        return {"mode_sent": bool(res.mode_sent)}
+
+    def takeoff(self, altitude: float, min_pitch: float = 0.0, yaw: float = 0.0,
+                lat: float = 0.0, lon: float = 0.0, timeout: float = 5.0) -> dict:
+        req = CommandTOL.Request()
+        req.min_pitch = float(min_pitch)
+        req.yaw = float(yaw)
+        req.latitude = float(lat)
+        req.longitude = float(lon)
+        req.altitude = float(altitude)
+        res = self._call(self.cli_takeoff, req, timeout)
+        return {"success": bool(res.success), "result": int(res.result)}
+
+    def land(self, lat: float = 0.0, lon: float = 0.0, altitude: float = 0.0,
+             yaw: float = 0.0, timeout: float = 5.0) -> dict:
+        req = CommandTOL.Request()
+        req.min_pitch = 0.0
+        req.yaw = float(yaw)
+        req.latitude = float(lat)
+        req.longitude = float(lon)
+        req.altitude = float(altitude)
+        res = self._call(self.cli_land, req, timeout)
+        return {"success": bool(res.success), "result": int(res.result)}
+
+    # --- action management (behavior / chase / navigate / kamikaze) ---
+    def _wait_future(self, future, timeout: float):
+        done = threading.Event()
+        future.add_done_callback(lambda _f: done.set())
+        if not done.wait(timeout):
+            raise TimeoutError("timed out waiting for action response")
+        return future.result()
+
+    def _emit_action(self, name: str, state: str, **extra) -> None:
+        payload = {"name": name, "state": state}
+        payload.update(extra)
+        self._emit({"type": "action", "data": payload})
+
+    def action_status(self) -> dict:
+        with self._action_lock:
+            actions = [{"name": a["name"], "state": a["state"], "feedback": a.get("feedback")}
+                       for a in self._actions.values()]
+        return {"active": bool(actions), "actions": actions}
+
+    def _start_action(self, name, client, goal_msg, fb_extractor, res_extractor,
+                      accept_timeout: float = 6.0) -> dict:
+        # Only re-starting the *same* action while it's still pending is blocked;
+        # different actions run concurrently.
+        with self._action_lock:
+            ca = self._actions.get(name)
+            if ca is not None and ca["state"] in ("sending", "accepted"):
+                raise RuntimeError(
+                    f"action '{name}' already running; cancel it first")
+        if not client.wait_for_server(timeout_sec=2.0):
+            raise TimeoutError(f"action server '{name}' unavailable")
+
+        with self._action_lock:
+            self._actions[name] = {"name": name, "state": "sending", "handle": None, "feedback": None}
+        self._emit_action(name, "sending")
+
+        send_future = client.send_goal_async(
+            goal_msg, feedback_callback=lambda fb: self._on_action_feedback(name, fb, fb_extractor))
+        goal_handle = self._wait_future(send_future, accept_timeout)
+
+        if not goal_handle.accepted:
+            with self._action_lock:
+                self._actions.pop(name, None)
+            self._emit_action(name, "rejected")
+            return {"accepted": False}
+
+        with self._action_lock:
+            self._actions[name] = {"name": name, "state": "accepted",
+                                   "handle": goal_handle, "feedback": None}
+        self._emit_action(name, "accepted")
+
+        result_future = goal_handle.get_result_async()
+        result_future.add_done_callback(lambda f: self._on_action_result(name, f, res_extractor))
+        return {"accepted": True}
+
+    def _on_action_feedback(self, name, fb_wrapper, extractor) -> None:
+        try:
+            data = extractor(fb_wrapper.feedback)
+        except Exception as exc:
+            self.get_logger().warn(f"feedback extract error: {exc}")
+            return
+        with self._action_lock:
+            a = self._actions.get(name)
+            if a is not None:
+                a["feedback"] = data
+        self._emit_action(name, "feedback", feedback=data)
+
+    def _on_action_result(self, name, future, extractor) -> None:
+        try:
+            result = future.result()
+            state = _GOAL_STATUS.get(int(result.status), "finished")
+            res_data = extractor(result.result)
+        except Exception as exc:
+            with self._action_lock:
+                self._actions.pop(name, None)
+            self._emit_action(name, "error", error=str(exc))
+            return
+        with self._action_lock:
+            self._actions.pop(name, None)
+        self._emit_action(name, state, result=res_data)
+
+    def cancel_action(self, name: Optional[str] = None) -> dict:
+        """Cancel one named action, or every action when name is None (the UI's
+        single Cancel button). Cancels both goals this backend is tracking AND —
+        crucially — sends a "cancel all goals" request straight to each action
+        server, so a chase/behavior that is running but untracked here (backend
+        restarted, or issued by a behavior tree) is still stopped."""
+        with self._action_lock:
+            if name is not None:
+                items = [self._actions[name]] if name in self._actions else []
+            else:
+                items = list(self._actions.values())
+        targets = [name] if name is not None else list(self._cancel_clients.keys())
+
+        canceled: list[str] = []
+        # 1) Cancel goals we hold a handle for (immediate, cleans up local state).
+        for a in items:
+            handle = a.get("handle")
+            if handle is not None:
+                handle.cancel_goal_async()
+                self._emit_action(a["name"], "canceling")
+                canceled.append(a["name"])
+
+        # 2) Tell each target server to cancel ALL its goals. A default-constructed
+        #    CancelGoal request (zero goal_id + zero stamp) means "cancel all".
+        for tname in targets:
+            client = self._cancel_clients.get(tname)
+            if client is None:
+                continue
+            try:
+                if not client.wait_for_service(timeout_sec=1.0):
+                    continue
+                res = self._call(client, CancelGoal.Request(), 3.0)
+                if res is not None and len(res.goals_canceling) > 0:
+                    if tname not in canceled:
+                        self._emit_action(tname, "canceling")
+                        canceled.append(tname)
+            except Exception as exc:
+                self.get_logger().warn(f"cancel-all on '{tname}' failed: {exc}")
+
+        if not canceled:
+            return {"canceled": False, "reason": "no active action"}
+        return {"canceled": True, "names": canceled}
+
+    def start_behavior(self, command: str) -> dict:
+        if command not in ("fighter", "kamikaze"):
+            raise ValueError("command must be 'fighter' or 'kamikaze'")
+        goal = Command.Goal()
+        goal.command = command
+        return self._start_action(
+            ACTION_BEHAVIOR, self.act_behavior, goal,
+            lambda fb: {"status": fb.status},
+            lambda res: {"success": bool(res.success), "message": res.message})
+
+    def start_chase(self, target_team_number: int) -> dict:
+        goal = StartChase.Goal()
+        goal.target_team_number = int(target_team_number)
+        return self._start_action(
+            ACTION_CHASE, self.act_chase, goal,
+            lambda fb: {"distance_to_target_m": round(fb.distance_to_target_m, 1),
+                        "bearing_to_target_deg": round(fb.bearing_to_target_deg, 1)},
+            lambda res: {"success": bool(res.success), "message": res.message})
+
+    # MAV_FRAME_GLOBAL_RELATIVE_ALT_INT / MAV_CMD_DO_REPOSITION / DO_CHANGE_SPEED.
+    _FRAME_GLOBAL_REL_ALT_INT = 6
+    _MAV_CMD_DO_REPOSITION = 192
+    _MAV_CMD_DO_CHANGE_SPEED = 178
+
+    def goto_reposition(self, lat: float, lon: float, alt: float,
+                        throttle: float = -1.0, groundspeed: float = -1.0,
+                        timeout: float = 5.0) -> dict:
+        """"Fly here": send the plane to (lat, lon, alt) in GUIDED via
+        MAV_CMD_DO_REPOSITION (COMMAND_INT). This is ArduPilot's "fly to here" —
+        it commands the FCU directly (unlike the demo NavigateToCoordinate action,
+        which never touches mavros).
+
+        If `throttle` is > 0, a follow-up MAV_CMD_DO_CHANGE_SPEED sets the cruise
+        throttle to that percentage so the plane's speed is driven by throttle
+        rather than the default airspeed target (see set_throttle_pct)."""
+        req = CommandInt.Request()
+        req.broadcast = False
+        req.frame = self._FRAME_GLOBAL_REL_ALT_INT
+        req.command = self._MAV_CMD_DO_REPOSITION
+        req.current = 0
+        req.autocontinue = 0
+        req.param1 = float(groundspeed)   # ground speed (m/s); -1 = keep current
+        req.param2 = 1.0                  # MAV_DO_REPOSITION_FLAGS: bit0 = switch to guided
+        req.param3 = 0.0                  # loiter radius (0 = default)
+        req.param4 = float("nan")         # yaw (NaN = default)
+        req.x = int(round(float(lat) * 1e7))
+        req.y = int(round(float(lon) * 1e7))
+        req.z = float(alt)
+        res = self._call(self.cli_command_int, req, timeout)
+        out = {"success": bool(res.success), "lat": float(lat), "lon": float(lon),
+               "alt": float(alt)}
+        # Optional throttle-% speed control, applied after the goto so the plane is
+        # already switching to GUIDED when the throttle change lands.
+        if throttle is not None and float(throttle) > 0:
+            out["throttle_pct"] = float(throttle)
+            out["throttle_set"] = self.set_throttle_pct(float(throttle), timeout)
+        return out
+
+    def set_throttle_pct(self, throttle_pct: float, timeout: float = 5.0) -> bool:
+        """Set the cruise throttle to a percentage via MAV_CMD_DO_CHANGE_SPEED
+        (COMMAND_LONG). ArduPlane's do_change_speed sets throttle_cruise
+        (TRIM_THROTTLE) at runtime when param3 is in (0, 100]. We use speed type
+        Airspeed with speed=-1 so the airspeed branch is skipped (out of range)
+        and only the throttle field is applied. Runtime-only (not saved to
+        params), so it reverts on reboot."""
+        req = CommandLong.Request()
+        req.broadcast = False
+        req.command = self._MAV_CMD_DO_CHANGE_SPEED
+        req.confirmation = 0
+        req.param1 = 0.0                          # speed type: 0 = Airspeed
+        req.param2 = -1.0                         # speed (m/s): -1 = no airspeed change
+        req.param3 = float(max(0.0, min(100.0, throttle_pct)))  # throttle %
+        req.param4 = 0.0
+        req.param5 = 0.0
+        req.param6 = 0.0
+        req.param7 = 0.0
+        res = self._call(self.cli_command, req, timeout)
+        return bool(res.success)
+
+    def start_kamikaze(self, lat: float, lon: float, alt: float = 0.0) -> dict:
+        goal = StartKamikaze.Goal()
+        goal.coordinate = GeoPoint(latitude=float(lat), longitude=float(lon), altitude=float(alt))
+        return self._start_action(
+            ACTION_KAMIKAZE, self.act_kamikaze, goal,
+            lambda fb: {"distance_to_target_m": round(fb.distance_to_target_m, 1),
+                        "bearing_to_target_deg": round(fb.bearing_to_target_deg, 1)},
+            lambda res: {"success": bool(res.success), "qr_message": res.qr_message})
+
+    def set_event_sink(self, sink: EventSink) -> None:
+        self._event_sink = sink
+
+    # --- subscription callbacks (ROS executor thread) ---
+    def _touch(self):
+        self._last_telemetry_stamp = time.time()
+
+    def _on_state(self, msg: State):
+        with self._lock:
+            self._state = msg
+            self._touch()
+
+    def _on_navsat(self, msg: NavSatFix):
+        with self._lock:
+            self._navsat = msg
+            self._touch()
+
+    def _on_rel_alt(self, msg: Float64):
+        with self._lock:
+            self._rel_alt = float(msg.data)
+
+    def _on_heading(self, msg: Float64):
+        with self._lock:
+            self._heading = float(msg.data)
+
+    def _on_vfr(self, msg: VfrHud):
+        with self._lock:
+            self._vfr = msg
+
+    def _on_battery(self, msg: BatteryState):
+        with self._lock:
+            self._battery = msg
+
+    def _on_home(self, msg: HomePosition):
+        with self._lock:
+            self._home = msg
+
+    def _on_waypoints(self, msg: WaypointList):
+        with self._lock:
+            self._waypoints = msg
+        self._emit({"type": "mission", "data": self._mission_dict(msg)})
+
+    def _on_planned_path(self, msg: GeoPath):
+        # An empty path means "clear" (chase disengaged or ended) — the frontend
+        # drops the line when points is empty.
+        points = [[p.pose.position.latitude, p.pose.position.longitude]
+                  for p in msg.poses]
+        self._emit({"type": "path", "data": {"points": points}})
+
+    def _on_statustext(self, msg: StatusText):
+        self._emit({
+            "type": "statustext",
+            "severity": int(msg.severity),
+            "level": _STATUSTEXT_LABELS.get(int(msg.severity), "info"),
+            "text": msg.text,
+            "stamp": time.time(),
+        })
+
+    # --- snapshot / events ---
+    def _emit(self, event: dict) -> None:
+        sink = self._event_sink
+        if sink is not None:
+            try:
+                sink(event)
+            except Exception as exc:  # never let a bad sink kill a ROS callback
+                self.get_logger().warn(f"event sink error: {exc}")
+
+    def _push_telemetry(self):
+        self._emit({"type": "telemetry", "data": self.status()})
+
+    @staticmethod
+    def _mission_dict(msg: Optional[WaypointList]) -> dict:
+        if msg is None:
+            return {"current_seq": 0, "count": 0}
+        return {"current_seq": int(msg.current_seq), "count": len(msg.waypoints)}
+
+    def status(self) -> dict:
+        """Curated telemetry snapshot — the only vehicle data the GCS consumes."""
+        with self._lock:
+            st, nav, vfr, bat, home, wps = (
+                self._state, self._navsat, self._vfr, self._battery,
+                self._home, self._waypoints)
+            rel_alt, heading, last = self._rel_alt, self._heading, self._last_telemetry_stamp
+
+        now = time.time()
+        position = None
+        gps = None
+        if nav is not None and not math.isnan(nav.latitude):
+            position = {
+                "lat": nav.latitude,
+                "lon": nav.longitude,
+                "alt_amsl": nav.altitude,
+                "rel_alt": rel_alt,
+            }
+            gps = {"fix_type": int(nav.status.status), "service": int(nav.status.service)}
+
+        battery = None
+        if bat is not None:
+            pct = bat.percentage
+            battery = {
+                "voltage": round(bat.voltage, 2),
+                "percentage": round(pct * 100.0, 1) if pct >= 0 else None,
+                "current": round(bat.current, 2),
+            }
+
+        home_d = None
+        if home is not None:
+            home_d = {"lat": home.geo.latitude, "lon": home.geo.longitude, "alt": home.geo.altitude}
+
+        return {
+            "connected": bool(st.connected) if st else False,
+            "armed": bool(st.armed) if st else False,
+            "guided": bool(st.guided) if st else False,
+            "mode": st.mode if st else "",
+            "system_status": int(st.system_status) if st else 0,
+            "position": position,
+            "gps": gps,
+            "heading": heading,
+            "airspeed": round(vfr.airspeed, 2) if vfr else None,
+            "groundspeed": round(vfr.groundspeed, 2) if vfr else None,
+            "throttle": round(vfr.throttle, 3) if vfr else None,
+            "climb": round(vfr.climb, 2) if vfr else None,
+            "battery": battery,
+            "home": home_d,
+            "mission": self._mission_dict(wps),
+            "telemetry_age": round(now - last, 2) if last else None,
+            "stamp": now,
+        }

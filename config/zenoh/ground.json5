@@ -1,0 +1,34 @@
+// zenoh-bridge-ros2dds config for the GROUND side (GCS PC).
+//
+// Listen mode: waits for the plane bridge to connect over ZeroTier. The plane
+// side already filters what crosses the link, so the ground allows everything
+// it receives and re-exposes the menara backend's own subscribers / service
+// clients / action clients so they match the plane's servers over zenoh.
+//
+// Run on the ground station:
+//   zenoh-bridge-ros2dds -c config/zenoh/ground.json5
+// Then start the backend as usual (it sees /plane1/* as if local).
+//
+// NOTE: verify key names against your installed zenoh-bridge-ros2dds version.
+{
+  mode: "peer",
+  listen: {
+    endpoints: ["tcp/0.0.0.0:7447"],
+  },
+  plugins: {
+    ros2dds: {
+      namespace: "/plane1",
+      allow: {
+        // Receive the bridged telemetry (as local subscribers).
+        subscribers: [".*"],
+        // The menara backend's mavros service + action clients.
+        service_clients: [".*"],
+        action_clients: [".*"],
+        // Not re-publishing ground topics onto the plane graph.
+        publishers: [],
+        service_servers: [],
+        action_servers: [],
+      },
+    },
+  },
+}

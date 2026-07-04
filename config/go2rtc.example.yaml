@@ -1,0 +1,29 @@
+# Example go2rtc config for menara.
+#
+# go2rtc ingests the camera RTSP feed and serves WebRTC/MSE to the browser.
+# menara's backend also registers the stream via go2rtc's API from the
+# dashboard's camera settings, so `streams` here is optional — but pinning it
+# makes go2rtc start the source on boot (useful on the plane's mini PC).
+#
+# Run:  go2rtc -config go2rtc.yaml
+# API/UI on :1984, RTSP server on :8554, WebRTC on :8555.
+
+api:
+  listen: ":1984"
+
+rtsp:
+  listen: ":8554"
+
+webrtc:
+  listen: ":8555"
+
+streams:
+  # Real onboard camera (replace with the actual URL):
+  cam: rtsp://192.168.1.50:554/stream1
+
+  # --- alternatives for bench testing (uncomment one) ---
+  # Fed by tools/ros_cam_to_rtsp.py publishing into go2rtc's RTSP server:
+  # cam: rtsp://127.0.0.1:8554/cam
+  #
+  # Synthetic test pattern straight from ffmpeg (no camera needed):
+  # cam: ffmpeg:virtual?video=testsrc#video=h264

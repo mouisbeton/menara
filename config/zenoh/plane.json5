@@ -1,0 +1,75 @@
+// zenoh-bridge-ros2dds config for the PLANE side (mini PC).
+//
+// Connect mode: the plane dials the ground's ZeroTier IP (NAT-friendly — only
+// the plane needs to reach out). This config is the bandwidth valve for the LTE
+// link: the `allow` lists are the ONLY ROS entities bridged to the ground.
+// Everything else — above all /plane1/camera raw images — stays on the plane;
+// video travels separately via go2rtc/WebRTC.
+//
+// Run on the mini PC (tools/plane_link.sh does this):
+//   zenoh-bridge-ros2dds -c config/zenoh/plane.json5
+// Replace GROUND_ZT_IP with the ground station's ZeroTier address.
+//
+// NOTE: verify key names against your installed zenoh-bridge-ros2dds version
+// (`--help` / the shipped DEFAULT_CONFIG.json5); the allow/deny schema has
+// evolved across releases.
+{
+  mode: "client",
+  connect: {
+    endpoints: ["tcp/GROUND_ZT_IP:7447"],
+  },
+  plugins: {
+    ros2dds: {
+      // Namespace of the vehicle. Keeps this bridge scoped to plane1.
+      namespace: "/plane1",
+
+      allow: {
+        // Telemetry the GCS displays (publishers on the plane → ground).
+        publishers: [
+          "/plane1/state",
+          "/plane1/global_position/global",
+          "/plane1/global_position/rel_alt",
+          "/plane1/global_position/compass_hdg",
+          "/plane1/vfr_hud",
+          "/plane1/battery",
+          "/plane1/home_position/home",
+          "/plane1/statustext/recv",
+          "/plane1/mission/waypoints",
+          // gece_es competition topics
+          "/plane1/telemetry",
+          "/plane1/adversary_telemetry_list",
+          "/plane1/jamming_area",
+          "/plane1/kamikaze_coordinate",
+          "/plane1/server_response",
+        ],
+        // The ground publishes nothing the plane consumes (control is via
+        // services/actions), so no subscribers are bridged.
+        subscribers: [],
+        // mavros command/mode/mission services the GCS calls.
+        service_servers: [
+          "/plane1/cmd/arming",
+          "/plane1/set_mode",
+          "/plane1/cmd/takeoff",
+          "/plane1/cmd/land",
+          "/plane1/mission/pull",
+          "/plane1/mission/push",
+          "/plane1/mission/clear",
+          "/plane1/mission/set_current",
+        ],
+        service_clients: [],
+        // Behavior / chase / navigate / kamikaze action servers.
+        action_servers: [
+          "/execute_behavior",
+          "/start_chase",
+          "/control/navigate_to_coordinate",
+          "/start_kamikaze",
+        ],
+        action_clients: [],
+      },
+      // Belt-and-suspenders: never bridge the raw camera image topic.
+      deny: {
+        publishers: ["/plane1/camera.*"],
+      },
+    },
+  },
+}

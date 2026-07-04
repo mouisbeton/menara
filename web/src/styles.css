@@ -1,0 +1,465 @@
+/* MIRAKSA GCS — "glass cockpit, daylight readable"
+   Light aeronautical-instrument theme. Mono (IBM Plex Mono) is the instrument
+   voice: brand, labels, readouts, chips. Sans (IBM Plex Sans) is body/UI. */
+
+:root {
+  --paper: #e9edf1;
+  --surface: #ffffff;
+  --surface-2: #f3f6f8;
+  --inset: #eef2f5;
+
+  --ink: #16212c;
+  --ink-2: #3d4c5a;
+  --muted: #6b7b8a;
+
+  --line: #d7dee5;
+  --line-strong: #c3cdd6;
+
+  --signal: #0a5cd6;
+  --signal-soft: #e5eefb;
+  --ok: #147d4e;
+  --ok-soft: #e2f2ea;
+  --warn: #a96a0a;
+  --warn-soft: #f6eddb;
+  --danger: #c62f22;
+  --danger-soft: #fbe6e3;
+  --target: #7a3fb0;
+
+  --mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
+  --sans: "IBM Plex Sans", ui-sans-serif, system-ui, -apple-system, sans-serif;
+
+  --radius: 5px;
+  --shadow: 0 1px 2px rgba(22, 33, 44, 0.06), 0 4px 16px rgba(22, 33, 44, 0.05);
+}
+
+* { box-sizing: border-box; }
+
+html, body, #root { height: 100%; margin: 0; }
+
+body {
+  background: var(--paper);
+  color: var(--ink);
+  font-family: var(--sans);
+  font-size: 13px;
+  -webkit-font-smoothing: antialiased;
+}
+
+.app { display: flex; flex-direction: column; height: 100vh; }
+
+/* ---- top bar / brand ---- */
+.topbar {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  padding: 0 16px;
+  height: 54px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--line);
+  box-shadow: 0 1px 0 rgba(22, 33, 44, 0.02);
+  flex-shrink: 0;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--mono);
+  font-weight: 600;
+  font-size: 15px;
+  letter-spacing: 0.22em;
+  color: var(--ink);
+}
+.brand-mark {
+  width: 10px; height: 10px;
+  background: var(--signal);
+  box-shadow: 0 0 0 3px var(--signal-soft);
+  transform: rotate(45deg);
+}
+.brand-sub {
+  font-size: 9px;
+  letter-spacing: 0.24em;
+  color: var(--muted);
+  border: 1px solid var(--line-strong);
+  border-radius: 3px;
+  padding: 1px 5px;
+}
+
+/* ---- HUD instrument tape ---- */
+.hud { display: flex; align-items: stretch; gap: 0; flex: 1; height: 100%; overflow: hidden; }
+.hud-group {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 0 16px;
+  border-left: 1px solid var(--line);
+}
+.hud-group:first-child { border-left: 0; padding-left: 4px; }
+.hud-action { margin-left: auto; background: var(--signal-soft); }
+
+.hud-item { display: flex; flex-direction: column; line-height: 1.15; }
+.hud-label {
+  font-family: var(--mono);
+  font-size: 9px;
+  font-weight: 500;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.hud-value {
+  font-family: var(--mono);
+  font-weight: 600;
+  font-size: 15px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+}
+.hud-unit { font-size: 9px; color: var(--muted); font-weight: 500; }
+
+/* ---- chips (annunciators) ---- */
+.chip {
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  padding: 3px 8px;
+  border-radius: 3px;
+  white-space: nowrap;
+}
+/* tinted (soft) states */
+.chip-ok { background: var(--ok-soft); color: var(--ok); }
+.chip-warn { background: var(--warn-soft); color: var(--warn); }
+.chip-mode { background: var(--signal-soft); color: var(--signal); }
+.chip-run { background: var(--warn-soft); color: var(--warn); }
+/* solid annunciator for critical states (armed, link lost) */
+.chip-bad { background: var(--danger); color: #fff; }
+
+/* ---- body / map / sidebar ---- */
+.link-banner {
+  background: var(--danger);
+  color: #fff;
+  font-family: var(--mono);
+  font-weight: 600;
+  font-size: 12px;
+  letter-spacing: 0.06em;
+  text-align: center;
+  padding: 7px;
+  animation: pulse 1.6s ease-in-out infinite;
+}
+@keyframes pulse { 50% { background: #a5261b; } }
+@media (prefers-reduced-motion: reduce) { .link-banner { animation: none; } }
+
+.body { flex: 1; display: flex; min-height: 0; }
+.map-pane { flex: 1; min-width: 0; position: relative; }
+.map { height: 100%; width: 100%; background: var(--inset); }
+
+.side {
+  width: 430px;
+  border-left: 1px solid var(--line);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  box-shadow: var(--shadow);
+  z-index: 500;
+}
+
+/* ---- tabs (in the top bar) ---- */
+.tabs { display: flex; align-items: stretch; height: 100%; margin-left: 8px; }
+.tab {
+  padding: 0 16px;
+  background: transparent;
+  border: none;
+  border-bottom: 2px solid transparent;
+  color: var(--muted);
+  cursor: pointer;
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  transition: color 0.12s;
+}
+.tab:hover { color: var(--ink-2); }
+.tab.active { color: var(--signal); border-bottom-color: var(--signal); }
+
+/* ---- top status strip (chips only) ---- */
+.statusbar { display: flex; align-items: center; gap: 8px; flex: 1; overflow: hidden; }
+.status-action {
+  display: flex; align-items: center; gap: 10px;
+  margin-left: 6px; padding-left: 10px; border-left: 1px solid var(--line);
+}
+.status-metric { font-family: var(--mono); font-size: 13px; font-weight: 600; color: var(--ink); font-variant-numeric: tabular-nums; }
+.status-metric i { color: var(--muted); font-style: normal; font-size: 9px; margin-left: 1px; }
+
+/* ---- instrument grid (primary monitor) ---- */
+.instruments { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+.inst-cell {
+  background: var(--inset);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  padding: 7px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.inst-label {
+  font-family: var(--mono); font-size: 9px; font-weight: 600;
+  letter-spacing: 0.1em; color: var(--muted);
+}
+.inst-value {
+  font-family: var(--mono); font-weight: 600; font-size: 23px; line-height: 1;
+  font-variant-numeric: tabular-nums; color: var(--ink);
+}
+.inst-unit { font-size: 10px; color: var(--muted); margin-left: 2px; font-weight: 500; }
+.inst-bad { border-color: #f2c8c2; background: var(--danger-soft); }
+.inst-bad .inst-value { color: var(--danger); }
+.inst-signal { border-color: #c3dbf8; background: var(--signal-soft); }
+.inst-signal .inst-value { color: var(--signal); }
+
+.panel { flex: 1; overflow: auto; padding: 14px; }
+
+/* ---- section labels ---- */
+.section-label {
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.14em;
+  color: var(--muted);
+  margin: 16px 0 8px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.section-label::before {
+  content: "";
+  width: 6px; height: 6px;
+  background: var(--signal);
+  flex-shrink: 0;
+}
+.section-label:first-child { margin-top: 0; }
+.section-label .muted { text-transform: none; letter-spacing: 0; }
+
+/* ---- buttons ---- */
+.panel button:not(.icon-btn), .toolbar button:not(.icon-btn) {
+  font-family: var(--sans);
+  font-size: 12px;
+  font-weight: 500;
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  padding: 6px 12px;
+  cursor: pointer;
+  transition: border-color 0.12s, background 0.12s, color 0.12s;
+}
+.panel button:not(.icon-btn):hover:not(:disabled),
+.toolbar button:not(.icon-btn):hover:not(:disabled) {
+  border-color: var(--signal);
+  color: var(--signal);
+  background: var(--signal-soft);
+}
+.panel button:disabled, .toolbar button:disabled { opacity: 0.45; cursor: not-allowed; }
+.panel button.primary { background: var(--signal); border-color: var(--signal); color: #fff; }
+.panel button.primary:hover:not(:disabled) { background: #0850bb; color: #fff; }
+.panel button.danger { background: var(--danger); border-color: var(--danger); color: #fff; }
+.panel button.danger:hover:not(:disabled) { background: #a5261b; color: #fff; }
+.toggle.on { border-color: var(--signal); color: var(--signal); background: var(--signal-soft); }
+
+.toolbar { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 8px; align-items: flex-end; }
+
+/* ---- inputs ---- */
+.panel select, .panel input, .field-row input {
+  font-family: var(--mono);
+  font-size: 12px;
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  padding: 6px 8px;
+}
+.panel select { font-family: var(--sans); }
+.panel input:focus, .panel select:focus, .field-row input:focus {
+  outline: none;
+  border-color: var(--signal);
+  box-shadow: 0 0 0 3px var(--signal-soft);
+}
+
+.field-row { display: flex; flex-direction: column; gap: 5px; margin-bottom: 10px; }
+.field-row > span {
+  font-family: var(--mono); font-size: 10px; text-transform: uppercase;
+  letter-spacing: 0.1em; color: var(--muted);
+}
+.field-row input { width: 100%; }
+
+/* ---- notes / result messages ---- */
+.note {
+  padding: 8px 10px;
+  border-radius: var(--radius);
+  font-size: 12px;
+  margin-bottom: 8px;
+  word-break: break-word;
+  border: 1px solid transparent;
+}
+.note-ok { background: var(--ok-soft); color: var(--ok); border-color: #bfe2ce; }
+.note-bad { background: var(--danger-soft); color: var(--danger); border-color: #f2c8c2; }
+.note-run { background: var(--signal-soft); color: var(--signal); border-color: #c3dbf8; }
+.note .fb {
+  display: flex; gap: 12px; flex-wrap: wrap; margin-top: 5px;
+  font-family: var(--mono); font-size: 11px; color: var(--ink-2);
+}
+
+/* ---- fly view: single screen, no scroll ---- */
+.panel-fly { overflow: hidden; display: flex; flex-direction: column; padding: 12px; }
+.fly { flex: 1; display: flex; flex-direction: column; gap: 10px; min-height: 0; }
+.fly > .control, .fly > .behavior { border-top: 1px solid var(--line); padding-top: 10px; }
+
+/* Camera sits between instruments and controls. Lock the frame to 16:9 so a
+   16:9 feed (e.g. 720p / 1080p) fills it edge-to-edge with no letterbox — the
+   go2rtc player object-fits the video, so any non-16:9 frame shows black bars. */
+.fly-camera { flex: 0 0 auto; min-height: 0; display: flex; justify-content: center; }
+.fly-camera .camera { display: flex; flex-direction: column; width: 100%; min-height: 0; }
+.fly-camera .camera-frame { flex: none; width: 100%; aspect-ratio: 16 / 9; min-height: 0; }
+
+/* Compact control/behavior so everything fits without scrolling. */
+.compact .section-label { margin: 6px 0 4px; }
+.compact .toolbar { margin-bottom: 4px; gap: 4px; }
+.compact .note { padding: 6px 8px; margin-bottom: 6px; font-size: 11px; }
+.compact button:not(.icon-btn) { padding: 5px 9px; font-size: 11.5px; }
+.compact .param-field input { width: 62px; }
+
+/* Dense horizontal control rows (pack buttons, fewer newlines). */
+.ctl-row { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; margin-bottom: 6px; }
+.ctl-row button.mini { padding: 5px 8px; }
+.ctl-row select { padding: 5px 6px; font-size: 11.5px; }
+.ctl-div { width: 1px; align-self: stretch; min-height: 24px; background: var(--line); margin: 0 3px; }
+.alt-in, .team-in { width: 54px; font-family: var(--mono); }
+.ctl-row .unit { font-family: var(--mono); font-size: 11px; color: var(--muted); margin-left: -1px; }
+.ctl-row .hint {
+  font-family: var(--mono); font-size: 10px; text-transform: uppercase;
+  letter-spacing: 0.08em; color: var(--signal);
+}
+
+/* Collapsible extras (navigate / kamikaze coordinate). */
+.more { margin: 4px 0 2px; }
+.more > summary {
+  font-family: var(--mono); font-size: 10px; text-transform: uppercase;
+  letter-spacing: 0.1em; color: var(--muted); cursor: pointer; padding: 3px 0;
+  list-style: none;
+}
+.more > summary::before { content: "▸ "; }
+.more[open] > summary::before { content: "▾ "; }
+.more[open] > summary { color: var(--ink-2); }
+
+/* ---- camera ---- */
+.camera-head { display: flex; align-items: center; gap: 6px; margin-bottom: 8px; }
+.camera-head .spacer { flex: 1; }
+.camera-frame {
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  background: #0d141b;
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.camera-iframe { width: 100%; height: 100%; border: 0; background: #0d141b; }
+.camera-placeholder {
+  color: #8fa2b2; font-size: 12px; display: flex; align-items: center; gap: 8px;
+  padding: 8px; text-align: center; font-family: var(--mono);
+}
+.cam-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--danger); }
+.camera { position: relative; }
+.camera-editor { margin-top: 8px; }
+
+/* In the no-scroll Fly view the camera has a fixed height slot, so the ⚙ editor
+   must float over the frame instead of pushing into the control/behavior rows. */
+.camera-compact .camera-editor {
+  position: absolute;
+  top: 34px; left: 0; right: 0;
+  z-index: 30;
+  margin-top: 0;
+  padding: 12px;
+  max-height: min(70vh, 460px);
+  overflow: auto;
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  box-shadow: 0 10px 30px rgba(15, 25, 40, 0.28);
+}
+
+/* Segmented source toggle (RTSP / ROS topic). */
+.seg { display: flex; gap: 0; margin-bottom: 10px; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+.seg-btn {
+  flex: 1; padding: 6px 8px; border: 0; border-radius: 0; background: var(--surface);
+  font-family: var(--mono); font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em;
+  color: var(--muted); cursor: pointer;
+}
+.seg-btn + .seg-btn { border-left: 1px solid var(--line); }
+.seg-btn.active { background: var(--signal); color: #fff; }
+
+/* ---- mission table ---- */
+.wp-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.wp-table th {
+  font-family: var(--mono); font-size: 10px; font-weight: 600; text-transform: uppercase;
+  letter-spacing: 0.08em; color: var(--muted); text-align: left;
+  padding: 6px 4px; border-bottom: 1px solid var(--line-strong);
+}
+.wp-table td { padding: 4px; border-bottom: 1px solid var(--line); }
+.wp-table input, .wp-table select {
+  width: 100%; font-family: var(--mono); font-size: 11px;
+  background: var(--surface); color: var(--ink);
+  border: 1px solid var(--line); border-radius: 3px; padding: 3px 5px;
+}
+.wp-table select { font-family: var(--sans); }
+.wp-table input:focus, .wp-table select:focus { outline: none; border-color: var(--signal); }
+.wp-table input[type="number"] { width: 96px; }
+.wp-current { background: var(--warn-soft); }
+
+.param-cell { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.param-field { display: flex; flex-direction: column; gap: 2px; }
+.param-field > span {
+  font-family: var(--mono); font-size: 9px; text-transform: uppercase;
+  letter-spacing: 0.06em; color: var(--muted);
+}
+.param-field input { width: 74px; }
+
+.row-actions { display: flex; gap: 2px; }
+.icon-btn {
+  background: transparent; border: none; color: var(--signal); cursor: pointer;
+  font-size: 14px; padding: 0 3px; line-height: 1;
+}
+.icon-btn:hover { color: #0850bb; }
+.icon-btn.del { color: var(--danger); }
+
+/* ---- server / feeds ---- */
+.feed-stats {
+  display: flex; flex-direction: column; gap: 5px;
+  font-family: var(--mono); font-size: 12px; color: var(--muted);
+}
+.feed-stats b { color: var(--ink); font-weight: 600; }
+
+/* ---- console ---- */
+.console { font-family: var(--mono); font-size: 12px; }
+.log-line {
+  display: flex; gap: 8px; padding: 3px 0;
+  border-bottom: 1px solid var(--line);
+}
+.log-lvl { color: var(--muted); text-transform: uppercase; width: 62px; flex-shrink: 0; }
+.log-emergency .log-lvl, .log-alert .log-lvl, .log-critical .log-lvl, .log-error .log-lvl { color: var(--danger); }
+.log-warning .log-lvl { color: var(--warn); }
+.log-text { white-space: pre-wrap; word-break: break-word; color: var(--ink-2); }
+
+.muted { color: var(--muted); }
+
+/* ---- leaflet chrome on light theme ---- */
+.leaflet-control-zoom a,
+.leaflet-control-layers {
+  border-color: var(--line-strong) !important;
+  color: var(--ink) !important;
+}
+.leaflet-bar { box-shadow: var(--shadow) !important; }
+
+/* marker divIcon containers */
+.plane-marker, .adv-marker, .wp-marker, .qr-marker { background: none; border: none; }

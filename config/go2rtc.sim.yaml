@@ -1,0 +1,27 @@
+# go2rtc config for the SIMULATION / bench path (ROS image topic -> RTSP -> go2rtc).
+#
+# menara runs the ros_cam_to_rtsp bridge, which PUBLISHES the ROS camera frames
+# into go2rtc's RTSP server (rtsp://127.0.0.1:8554/cam). go2rtc 1.9.14 rejects a
+# push to an *undeclared* stream, so `cam` must exist here — but declare it with
+# an EMPTY source. Do NOT give it a source URL:
+#   * a real camera URL (like go2rtc.example.yaml) fights the push, and
+#   * a self-reference (rtsp://127.0.0.1:8554/cam) makes go2rtc panic
+#     ("index out of range" in AddConsumer) if a viewer connects before the
+#     bridge is pushing. An empty stream just waits for the incoming publish.
+#
+# Run:  go2rtc -config src/menara/config/go2rtc.sim.yaml
+#   API/UI + player on :1984, RTSP server on :8554, WebRTC on :8555.
+# Then in the dashboard: source = "ROS topic (sim)", go2rtc URL http://localhost:1984,
+# stream name "cam", topic /plane1/camera. menara starts the bridge automatically.
+
+api:
+  listen: ":1984"
+
+rtsp:
+  listen: ":8554"
+
+webrtc:
+  listen: ":8555"
+
+streams:
+  cam:   # empty on purpose — accepts the bridge's RTSP push, no source to pull
