@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  CycloneDDS config for the ground-side menara backend (and the ground
+  zenoh-bridge-ros2dds, which should point CYCLONEDDS_URI at this same file).
+
+  Why menara runs on CycloneDDS: zenoh-bridge-ros2dds embeds CycloneDDS and
+  hardcodes CycloneDDS's request-header (SampleIdentity) wire format when it
+  routes ROS 2 *services*. A FastDDS-framed request is silently dropped, so
+  mission pull/push, arm, set_mode all time out (the menara MISSION "Read"
+  button fails). Matching the bridge's vendor fixes it. mavros on the plane
+  must run on CycloneDDS too (see CYCLONE_MIGRATION_PI_TASK.md).
+
+  Why loopback-only: on the ground PC the only DDS participants are menara and
+  the ground zenoh-bridge, both local. Binding to `lo` keeps DDS discovery off
+  the ZeroTier interface (PLAN.md rejected raw DDS over ZeroTier — zenoh carries
+  the air link, DDS stays on-host).
+-->
+<CycloneDDS xmlns="https://cdds.io/config"
+            xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+            xsi:schemaLocation="https://cdds.io/config https://raw.githubusercontent.com/eclipse-cyclonedds/cyclonedds/master/etc/cyclonedds.xsd">
+  <Domain Id="any">
+    <General>
+      <Interfaces>
+        <NetworkInterface name="lo" presence_required="false"/>
+      </Interfaces>
+      <AllowMulticast>false</AllowMulticast>
+    </General>
+    <Discovery>
+      <ParticipantIndex>auto</ParticipantIndex>
+      <Peers>
+        <Peer address="localhost"/>
+      </Peers>
+    </Discovery>
+  </Domain>
+</CycloneDDS>

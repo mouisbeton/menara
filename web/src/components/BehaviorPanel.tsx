@@ -1,17 +1,13 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { api } from "../api/client";
-import type { ActionState } from "../api/types";
-import { useStore } from "../state/store";
+import type { ActionEventData, ActionState } from "../api/types";
+import { displayActions, RUNNING_ACTION_STATES, useStore } from "../state/store";
 
-const RUNNING: ActionState[] = ["sending", "accepted", "executing", "feedback", "canceling"];
 const GOOD: ActionState[] = ["succeeded"];
 const BAD: ActionState[] = ["aborted", "rejected", "error", "canceled"];
 
-function ActionStatus() {
-  const action = useStore((s) => s.action);
-  if (!action) return <div className="note">No action running.</div>;
-
-  const cls = RUNNING.includes(action.state)
+function ActionRow({ action }: { action: ActionEventData }) {
+  const cls = RUNNING_ACTION_STATES.includes(action.state)
     ? "note note-run"
     : GOOD.includes(action.state)
       ? "note note-ok"
@@ -31,6 +27,47 @@ function ActionStatus() {
       )}
       {action.result && <div className="fb">result: {JSON.stringify(action.result)}</div>}
       {action.error && <div className="fb">error: {action.error}</div>}
+    </div>
+  );
+}
+
+function ActionStatus() {
+  const actions = useStore((s) => s.actions);
+  const lastActionName = useStore((s) => s.lastActionName);
+  const shown = useMemo(() => displayActions(actions, lastActionName), [actions, lastActionName]);
+  if (shown.length === 0) return <div className="note">No action running.</div>;
+  return (
+    <>
+      {shown.map((a) => (
+        <ActionRow key={a.name} action={a} />
+      ))}
+    </>
+  );
+}
+
+// Live QR-dive readout: mripat streams this while a kamikaze dive runs. The
+// three pills track the rulebook gates — the QR must be DETECTED, entirely
+// IN HIT AREA (zero tolerance), and DECODED — and the payload/aim show once read.
+function KamikazeStatus() {
+  const k = useStore((s) => s.kamikaze);
+  if (!k) return null;
+  const stale = Date.now() / 1000 - k.stamp > 3;
+  const pill = (on: boolean, label: string) => (
+    <span className={`kmk-pill ${on ? "kmk-on" : "kmk-off"}`}>{label}</span>
+  );
+  return (
+    <div className={`note kmk ${stale ? "kmk-stale" : ""}`}>
+      <div className="kmk-pills">
+        {pill(k.detected, "DETECTED")}
+        {pill(k.in_hit_area, "IN HIT AREA")}
+        {pill(k.decoded, "DECODED")}
+      </div>
+      <div className="fb">
+        {k.decoded && k.qr_text && <span>qr=&quot;{k.qr_text}&quot;</span>}
+        <span>ex={k.error_x.toFixed(2)}</span>
+        <span>ey={k.error_y.toFixed(2)}</span>
+        {stale && <span>(stale)</span>}
+      </div>
     </div>
   );
 }
@@ -73,6 +110,7 @@ export default function BehaviorPanel({ compact = false }: { compact?: boolean }
     <div className={compact ? "behavior compact" : "behavior"}>
       <div className="section-label">Behavior</div>
       <ActionStatus />
+      <KamikazeStatus />
       <div className="ctl-row">
         <button className="mini" disabled={busy || blocked} onClick={() => run("Fighter", () => api.actions.behavior("fighter"))}>Fighter</button>
         <button className="mini" disabled={busy || blocked} onClick={() => run("Kamikaze BT", () => api.actions.behavior("kamikaze"))}>Kamikaze</button>

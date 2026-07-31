@@ -67,7 +67,7 @@ class Hub:
             kind = (event.get("data") or {}).get("kind")
             if kind:
                 self._retained[f"server:{kind}"] = event
-        elif etype in ("telemetry", "mission", "camera", "link", "action"):
+        elif etype in ("telemetry", "mission", "camera", "link", "action", "kamikaze"):
             self._retained[etype] = event
         loop = self.loop
         if loop is None:
@@ -262,7 +262,7 @@ def create_app(node, cfg, hub: Hub, web_dir: Optional[str] = None) -> FastAPI:
     @app.put("/api/camera-config")
     async def put_camera_config(payload: dict = Body(...)):
         patch = {k: payload[k] for k in
-                 ("source", "rtsp_url", "topic", "fps", "go2rtc_url", "stream_name") if k in payload}
+                 ("source", "rtsp_url", "topic", "fps", "go2rtc_url", "stream_name", "player") if k in payload}
         try:
             return await camera.update_config(patch)
         except Exception as exc:

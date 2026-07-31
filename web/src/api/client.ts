@@ -75,6 +75,7 @@ export const api = {
       fps?: number;
       go2rtc_url?: string;
       stream_name?: string;
+      player?: "webrtc" | "mjpeg";
     }) => jsonFetch("/api/camera-config", { method: "PUT", body: JSON.stringify(patch) }),
   },
 };

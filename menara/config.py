@@ -27,8 +27,13 @@ DEFAULTS: dict[str, Any] = {
     "poll": {"jamming": 3.0, "qr": 3.0, "telemetry": 2.0, "servertime": 5.0},
     # source: "rtsp" (real plane) or "topic" (sim; menara bridges the ROS image
     # topic into go2rtc via ffmpeg). topic/fps are only used in "topic" mode.
+    # player: browser transport for the go2rtc iframe. "webrtc" (default) = low-
+    # latency WebRTC/UDP, needs an H.264/etc WebRTC-capable stream. "mjpeg" = the
+    # go2rtc mode=mjpeg player, for MJPEG-only sources (e.g. rpicam-vid on a Pi 5
+    # with no H.264 encoder) that WebRTC/MSE can't play.
     "camera": {"source": "rtsp", "rtsp_url": "", "topic": "/plane1/camera", "fps": 15,
-               "go2rtc_url": "http://localhost:1984", "stream_name": "cam"},
+               "go2rtc_url": "http://localhost:1984", "stream_name": "cam",
+               "player": "webrtc"},
     "plane_host": "",
     "tiles": {"cache_dir": ""},
 }

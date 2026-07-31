@@ -1,5 +1,5 @@
-import { useMemo } from "react";
-import { CircleMarker, LayersControl, MapContainer, Marker, Polyline, TileLayer, Tooltip } from "react-leaflet";
+import { useMemo, useState } from "react";
+import { CircleMarker, LayersControl, MapContainer, Marker, Polyline, TileLayer, Tooltip, useMapEvents } from "react-leaflet";
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
 import { useStore } from "../state/store";
@@ -22,6 +22,23 @@ function planeIcon(headingDeg: number): L.DivIcon {
     iconSize: [34, 34],
     iconAnchor: [17, 17],
   });
+}
+
+function CursorCoords() {
+  const [pos, setPos] = useState<{ lat: number; lng: number } | null>(null);
+
+  useMapEvents({
+    mousemove: (e) => setPos(e.latlng),
+    mouseout: () => setPos(null),
+  });
+
+  if (!pos) return null;
+
+  return (
+    <div className="cursor-coords">
+      {pos.lat.toFixed(6)}, {pos.lng.toFixed(6)}
+    </div>
+  );
 }
 
 export default function MapView() {
@@ -49,6 +66,7 @@ export default function MapView() {
       <MissionLayer />
       <PlannedPathLayer />
       <FlyHereLayer />
+      <CursorCoords />
 
       {trail.length > 1 && <Polyline positions={trail} pathOptions={{ color: "#1e7bff", weight: 2, opacity: 0.75 }} />}
 

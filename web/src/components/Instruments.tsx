@@ -1,7 +1,5 @@
-import type { ActionState } from "../api/types";
-import { useStore } from "../state/store";
-
-const RUNNING: ActionState[] = ["sending", "accepted", "executing", "feedback", "canceling"];
+import { useMemo } from "react";
+import { targetAction, useStore } from "../state/store";
 
 function num(v: number | string | undefined): number | null {
   return typeof v === "number" ? v : null;
@@ -25,11 +23,12 @@ function Cell({ label, value, unit, tone }: { label: string; value: string; unit
 // The primary monitoring surface: large, glanceable flight instruments.
 export default function Instruments() {
   const v = useStore((s) => s.vehicle);
-  const action = useStore((s) => s.action);
-  const running = action != null && RUNNING.includes(action.state);
-  const tgt = running ? num(action?.feedback?.distance_to_target_m) : null;
+  const actionsMap = useStore((s) => s.actions);
+  const tgtAction = useMemo(() => targetAction(actionsMap), [actionsMap]);
+  const tgt = tgtAction ? num(tgtAction.feedback?.distance_to_target_m) : null;
 
   const battPct = v?.battery?.percentage;
+  const battV = v?.battery?.voltage;
   const battTone = battPct != null && battPct < 20 ? "bad" : undefined;
 
   return (
@@ -43,8 +42,8 @@ export default function Instruments() {
       <Cell label="THR" value={v?.throttle != null ? `${Math.round(v.throttle * 100)}` : "––"} unit="%" />
       <Cell
         label="BATT"
-        value={battPct != null ? `${battPct}` : fmt(v?.battery?.voltage, 1)}
-        unit={battPct != null ? "%" : "V"}
+        value={battV != null ? fmt(battV, 1) : (battPct != null ? `${battPct}` : "––")}
+        unit={battV != null ? "V" : "%"}
         tone={battTone}
       />
       {tgt != null ? (

@@ -22,7 +22,22 @@ export interface VehicleStatus {
   battery: { voltage: number; percentage: number | null; current: number } | null;
   home: { lat: number; lon: number; alt: number } | null;
   mission: { current_seq: number; count: number };
+  kamikaze: KamikazeStatus | null;
   telemetry_age: number | null;
+  stamp: number;
+}
+
+// Live QR-dive status from mripat (via bacok's kamikaze mission). Present while
+// the dive is running; null otherwise.
+export interface KamikazeStatus {
+  detected: boolean;
+  in_hit_area: boolean;
+  decoded: boolean;
+  qr_text: string;
+  error_x: number;
+  error_y: number;
+  frame_width: number;
+  frame_height: number;
   stamp: number;
 }
 
@@ -38,6 +53,7 @@ export interface AppConfig {
     fps: number;
     go2rtc_url: string;
     stream_name: string;
+    player: "webrtc" | "mjpeg";
   };
   plane_host: string;
 }
@@ -161,4 +177,5 @@ export type WsEvent =
   | { type: "camera"; data: CameraHealth }
   | { type: "link"; data: LinkState }
   | { type: "action"; data: ActionEventData }
-  | { type: "path"; data: { points: [number, number][] } };
+  | { type: "path"; data: { points: [number, number][] } }
+  | { type: "kamikaze"; data: KamikazeStatus };

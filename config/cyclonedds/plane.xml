@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  CycloneDDS config for the PLANE-side Cyclone group: mavros, bacok, and the
+  zenoh-bridge (connect mode). Point CYCLONEDDS_URI at this file for all three.
+
+  IMPORTANT — this is the OPPOSITE of the ground config, on purpose.
+  The plane runs a MIXED DDS graph: CycloneDDS for the service path (mavros,
+  bacok) and FastDDS + shared memory for the camera pipeline (mripat). Topics
+  cross vendors, but only if the two vendors can DISCOVER each other. FastDDS
+  runs its SPDP discovery over the real NIC's multicast, and `lo` has no
+  MULTICAST flag — so a loopback-only Cyclone config CANNOT see the FastDDS
+  group and cross-vendor telemetry silently dies. The Cyclone group must bind
+  to the same real interface with multicast enabled.
+
+  EDIT the interface name below to your companion computer's primary NIC (the
+  one FastDDS uses — often wlan0 or eth0). Verify with `ip -br link`.
+
+  Pair this with `ROS_AUTOMATIC_DISCOVERY_RANGE=SUBNET` on the rmw processes
+  (mavros, bacok) so the ROS localhost default doesn't clamp discovery back to
+  the host. Net exposure is identical to what FastDDS already had on this NIC.
+-->
+<CycloneDDS xmlns="https://cdds.io/config"
+            xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+            xsi:schemaLocation="https://cdds.io/config https://raw.githubusercontent.com/eclipse-cyclonedds/cyclonedds/master/etc/cyclonedds.xsd">
+  <Domain Id="any">
+    <General>
+      <Interfaces>
+        <NetworkInterface name="wlan0" presence_required="false"/>
+      </Interfaces>
+      <AllowMulticast>true</AllowMulticast>
+    </General>
+  </Domain>
+</CycloneDDS>

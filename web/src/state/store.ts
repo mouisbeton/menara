@@ -1,10 +1,12 @@
 import { create } from "zustand";
 import type {
   ActionEventData,
+  ActionState,
   Adversary,
   AppConfig,
   CameraHealth,
   JammingArea,
+  KamikazeStatus,
   LinkState,
   QrCoord,
   ServerHealth,
@@ -13,6 +15,38 @@ import type {
   Waypoint,
   WsEvent,
 } from "../api/types";
+
+export const RUNNING_ACTION_STATES: ActionState[] = [
+  "sending",
+  "accepted",
+  "executing",
+  "feedback",
+  "canceling",
+];
+
+// Actions currently in flight (multiple can run concurrently).
+export function runningActions(actions: Record<string, ActionEventData>): ActionEventData[] {
+  return Object.values(actions).filter((a) => RUNNING_ACTION_STATES.includes(a.state));
+}
+
+// The running action carrying live target geometry (distance/bearing). This is
+// what the HUD chip and the TARGET instrument cell read, so a sibling action's
+// feedback (e.g. execute_behavior's "Distance remaining") can't blank it out.
+export function targetAction(actions: Record<string, ActionEventData>): ActionEventData | null {
+  return runningActions(actions).find((a) => a.feedback?.distance_to_target_m != null) ?? null;
+}
+
+// What the Behavior panel lists: every running action, or the most recent
+// finished one (so its result/error stays visible) when nothing is running.
+export function displayActions(
+  actions: Record<string, ActionEventData>,
+  lastActionName: string | null,
+): ActionEventData[] {
+  const running = runningActions(actions);
+  if (running.length > 0) return running;
+  const last = lastActionName ? actions[lastActionName] : null;
+  return last ? [last] : [];
+}
 
 interface ServerState {
   jamming: JammingArea[];
@@ -49,8 +83,12 @@ interface AppState {
   log: StatusTextEvent[];
   config: AppConfig | null;
 
-  // Latest action event (behavior/chase/navigate/kamikaze status + feedback).
-  action: ActionEventData | null;
+  // Live actions keyed by name (behavior/chase/navigate/kamikaze). Multiple can
+  // run at once (e.g. execute_behavior + start_chase), so each keeps its own
+  // slot instead of clobbering a single field. lastActionName tracks the most
+  // recently updated one so a finished action can still show its result.
+  actions: Record<string, ActionEventData>;
+  lastActionName: string | null;
 
   // Competition server feeds.
   server: ServerState;
@@ -76,6 +114,10 @@ interface AppState {
   // actively routing around a jamming zone.
   plannedPath: [number, number][];
 
+  // Live kamikaze QR-dive status (from mripat, streamed while diving). null
+  // until the first status arrives / after the mission ends.
+  kamikaze: KamikazeStatus | null;
+
   setWsConnected: (v: boolean) => void;
   setConfig: (c: AppConfig) => void;
   ingest: (event: WsEvent) => void;
@@ -97,7 +139,8 @@ export const useStore = create<AppState>((set) => ({
   trail: [],
   log: [],
   config: null,
-  action: null,
+  actions: {},
+  lastActionName: null,
   server: { jamming: [], qr: null, adversaries: [], health: null },
   camera: null,
   link: null,
@@ -106,6 +149,7 @@ export const useStore = create<AppState>((set) => ({
   flyHere: { armed: false, alt: 50, throttle: 0 },
   navTarget: null,
   plannedPath: [],
+  kamikaze: null,
 
   setWsConnected: (v) => set({ wsConnected: v }),
   setConfig: (c) => set({ config: c }),
@@ -142,24 +186,38 @@ export const useStore = create<AppState>((set) => ({
               if (trail.length > TRAIL_MAX) trail = trail.slice(trail.length - TRAIL_MAX);
             }
           }
-          return { vehicle: v, mission: v.mission ?? s.mission, trail };
+          // The snapshot carries the latest kamikaze status; a null in the
+          // snapshot means "no fresher dedicated event", so keep the live one.
+          return {
+            vehicle: v,
+            mission: v.mission ?? s.mission,
+            trail,
+            kamikaze: v.kamikaze ?? s.kamikaze,
+          };
         }
         case "mission":
           return { mission: event.data };
+        case "kamikaze":
+          return { kamikaze: event.data };
         case "action": {
           const a = event.data;
-          // Feedback keeps the running action; just refresh its feedback.
-          if (a.state === "feedback") {
-            const prev = s.action;
-            return {
-              action: {
-                name: a.name,
-                state: prev && prev.name === a.name ? prev.state : "executing",
-                feedback: a.feedback,
-              },
-            };
-          }
-          return { action: a };
+          const prev = s.actions[a.name];
+          // A bare "feedback" event keeps the action's prior state and just
+          // refreshes its feedback payload; anything else replaces the entry.
+          const next: ActionEventData =
+            a.state === "feedback"
+              ? {
+                  name: a.name,
+                  state: prev ? prev.state : "executing",
+                  feedback: a.feedback,
+                  result: prev?.result,
+                  error: prev?.error,
+                }
+              : a;
+          return {
+            actions: { ...s.actions, [a.name]: next },
+            lastActionName: a.name,
+          };
         }
         case "statustext": {
           const entry: StatusTextEvent = {

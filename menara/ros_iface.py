@@ -31,6 +31,7 @@ from mavros_msgs.srv import (WaypointPull, WaypointPush, WaypointClear, Waypoint
 
 from biti.action import Command
 from gece_es.action import StartChase, StartKamikaze
+from gece_es.msg import KamikazeStatus
 from action_msgs.srv import CancelGoal
 
 from menara import missions
@@ -52,6 +53,14 @@ _LATCHED.reliability = QoSReliabilityPolicy.RELIABLE
 
 # action_msgs/GoalStatus terminal codes.
 _GOAL_STATUS = {2: "executing", 4: "succeeded", 5: "canceled", 6: "aborted"}
+
+
+def _stamp_to_sec(stamp) -> Optional[float]:
+    """builtin_interfaces/Time -> float seconds (None when unset/zero)."""
+    if stamp is None:
+        return None
+    secs = float(stamp.sec) + float(stamp.nanosec) / 1e9
+    return round(secs, 3) if secs > 0 else None
 
 # Severity threshold (MAV_SEVERITY): <=4 is warning/error/critical/alert/emergency.
 _STATUSTEXT_LABELS = {
@@ -77,6 +86,10 @@ class MenaraNode(Node):
         self._home: Optional[HomePosition] = None
         self._waypoints: Optional[WaypointList] = None
         self._last_telemetry_stamp: float = 0.0
+        # Latest kamikaze QR-dive status (from mripat, via bacok's mission). Kept
+        # for the snapshot; a rate-limited event stream carries live transitions.
+        self._kamikaze_status: Optional[KamikazeStatus] = None
+        self._kamikaze_emit_stamp: float = 0.0
 
         ns = config.mavros_ns
         self.create_subscription(State, f"{ns}/state", self._on_state, 10)
@@ -101,6 +114,11 @@ class MenaraNode(Node):
         # is global (no namespace), like the chase node's /chase/planned_path.
         self.create_subscription(GeoPath, "/chase/planned_path_geo",
                                  self._on_planned_path, 10)
+        # Kamikaze QR-dive status: mripat publishes per processed frame while the
+        # dive is running (detected / in-hit-area / decoded + pixel error). Lets
+        # the GCS show the operator whether the QR is being read during the dive.
+        self.create_subscription(KamikazeStatus, f"{ns}/kamikaze_status",
+                                 self._on_kamikaze_status, qos_profile_sensor_data)
 
         # Service clients. A reentrant group lets a service response be handled
         # while other callbacks run, so blocking calls from the API thread don't
@@ -149,6 +167,9 @@ class MenaraNode(Node):
         # a chase goal) coexist instead of blocking each other.
         self._action_lock = threading.Lock()
         self._actions: dict[str, dict] = {}
+        # Monotonic token stamped on each goal so a stale result/feedback callback
+        # (e.g. from a preempted goal) can't clobber a newer goal in the same slot.
+        self._action_seq = 0
 
         # ~5 Hz telemetry push to the web layer.
         self.create_timer(0.2, self._push_telemetry)
@@ -267,51 +288,67 @@ class MenaraNode(Node):
             raise TimeoutError(f"action server '{name}' unavailable")
 
         with self._action_lock:
-            self._actions[name] = {"name": name, "state": "sending", "handle": None, "feedback": None}
+            self._action_seq += 1
+            token = self._action_seq
+            self._actions[name] = {"name": name, "state": "sending", "handle": None,
+                                   "feedback": None, "token": token}
         self._emit_action(name, "sending")
 
         send_future = client.send_goal_async(
-            goal_msg, feedback_callback=lambda fb: self._on_action_feedback(name, fb, fb_extractor))
+            goal_msg, feedback_callback=lambda fb: self._on_action_feedback(name, token, fb, fb_extractor))
         goal_handle = self._wait_future(send_future, accept_timeout)
 
         if not goal_handle.accepted:
             with self._action_lock:
-                self._actions.pop(name, None)
+                if self._actions.get(name, {}).get("token") == token:
+                    self._actions.pop(name, None)
             self._emit_action(name, "rejected")
             return {"accepted": False}
 
         with self._action_lock:
-            self._actions[name] = {"name": name, "state": "accepted",
-                                   "handle": goal_handle, "feedback": None}
+            # Only claim the slot if a newer goal hasn't already taken it.
+            if self._actions.get(name, {}).get("token") == token:
+                self._actions[name] = {"name": name, "state": "accepted",
+                                       "handle": goal_handle, "feedback": None, "token": token}
         self._emit_action(name, "accepted")
 
         result_future = goal_handle.get_result_async()
-        result_future.add_done_callback(lambda f: self._on_action_result(name, f, res_extractor))
+        result_future.add_done_callback(lambda f: self._on_action_result(name, token, f, res_extractor))
         return {"accepted": True}
 
-    def _on_action_feedback(self, name, fb_wrapper, extractor) -> None:
+    def _slot_is(self, name, token) -> bool:
+        """True if the tracked goal in `name`'s slot is still this token — i.e. a
+        newer goal hasn't superseded it. Caller must hold _action_lock."""
+        a = self._actions.get(name)
+        return a is not None and a.get("token") == token
+
+    def _on_action_feedback(self, name, token, fb_wrapper, extractor) -> None:
         try:
             data = extractor(fb_wrapper.feedback)
         except Exception as exc:
             self.get_logger().warn(f"feedback extract error: {exc}")
             return
         with self._action_lock:
-            a = self._actions.get(name)
-            if a is not None:
-                a["feedback"] = data
+            if not self._slot_is(name, token):
+                return  # stale: a newer goal owns this slot
+            self._actions[name]["feedback"] = data
         self._emit_action(name, "feedback", feedback=data)
 
-    def _on_action_result(self, name, future, extractor) -> None:
+    def _on_action_result(self, name, token, future, extractor) -> None:
         try:
             result = future.result()
             state = _GOAL_STATUS.get(int(result.status), "finished")
             res_data = extractor(result.result)
         except Exception as exc:
             with self._action_lock:
+                if not self._slot_is(name, token):
+                    return
                 self._actions.pop(name, None)
             self._emit_action(name, "error", error=str(exc))
             return
         with self._action_lock:
+            if not self._slot_is(name, token):
+                return  # superseded by a newer goal; don't clobber it
             self._actions.pop(name, None)
         self._emit_action(name, state, result=res_data)
 
@@ -358,9 +395,42 @@ class MenaraNode(Node):
             return {"canceled": False, "reason": "no active action"}
         return {"canceled": True, "names": canceled}
 
+    def _preempt(self, name: str, timeout: float = 3.0) -> None:
+        """Cancel a running same-named goal and wait for it to clear so a new goal
+        can take its place — used to let a button swap behaviors instantly instead
+        of erroring with "already running; cancel it first". If the action server
+        doesn't confirm the cancel within `timeout`, we drop our local tracking
+        anyway so the new goal isn't blocked (the fresh goal supersedes the stale
+        one server-side)."""
+        with self._action_lock:
+            ca = self._actions.get(name)
+            handle = ca.get("handle") if ca else None
+        if ca is None:
+            return
+        if handle is not None:
+            try:
+                handle.cancel_goal_async()
+            except Exception as exc:
+                self.get_logger().warn(f"preempt cancel on '{name}' failed: {exc}")
+        self._emit_action(name, "canceling")
+        # The result callback (_on_action_result) pops the entry once the goal
+        # reaches a terminal state; poll for that, then force-clear on timeout.
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with self._action_lock:
+                if name not in self._actions:
+                    return
+            time.sleep(0.05)
+        with self._action_lock:
+            self._actions.pop(name, None)
+
     def start_behavior(self, command: str) -> dict:
         if command not in ("fighter", "kamikaze"):
             raise ValueError("command must be 'fighter' or 'kamikaze'")
+        # Fighter and Kamikaze are the same action (execute_behavior) with a
+        # different command, so switching between them must preempt the running
+        # one first — the dashboard buttons should swap instantly.
+        self._preempt(ACTION_BEHAVIOR)
         goal = Command.Goal()
         goal.command = command
         return self._start_action(
@@ -369,6 +439,10 @@ class MenaraNode(Node):
             lambda res: {"success": bool(res.success), "message": res.message})
 
     def start_chase(self, target_team_number: int) -> dict:
+        # Preempt any chase we're still tracking so a re-press swaps target
+        # instantly and a slot left dangling by a slow/never-arriving cancel
+        # result can't wedge on "already running; cancel it first".
+        self._preempt(ACTION_CHASE)
         goal = StartChase.Goal()
         goal.target_team_number = int(target_team_number)
         return self._start_action(
@@ -438,13 +512,17 @@ class MenaraNode(Node):
         return bool(res.success)
 
     def start_kamikaze(self, lat: float, lon: float, alt: float = 0.0) -> dict:
+        # Same instant-swap / anti-wedge preempt as chase (see start_chase).
+        self._preempt(ACTION_KAMIKAZE)
         goal = StartKamikaze.Goal()
         goal.coordinate = GeoPoint(latitude=float(lat), longitude=float(lon), altitude=float(alt))
         return self._start_action(
             ACTION_KAMIKAZE, self.act_kamikaze, goal,
             lambda fb: {"distance_to_target_m": round(fb.distance_to_target_m, 1),
                         "bearing_to_target_deg": round(fb.bearing_to_target_deg, 1)},
-            lambda res: {"success": bool(res.success), "qr_message": res.qr_message})
+            lambda res: {"success": bool(res.success), "qr_message": res.qr_message,
+                         "track_start": _stamp_to_sec(res.track_start),
+                         "track_end": _stamp_to_sec(res.track_end)})
 
     def set_event_sink(self, sink: EventSink) -> None:
         self._event_sink = sink
@@ -495,6 +573,39 @@ class MenaraNode(Node):
                   for p in msg.poses]
         self._emit({"type": "path", "data": {"points": points}})
 
+    def _on_kamikaze_status(self, msg: KamikazeStatus):
+        # mripat publishes this per frame (~tens of Hz) while diving. Rate-limit
+        # the event stream to ~5 Hz, but always emit immediately on a flag
+        # transition (detected/in_hit_area/decoded) so the operator never misses
+        # the moment the QR enters the hit area or is read.
+        with self._lock:
+            prev = self._kamikaze_status
+            self._kamikaze_status = msg
+        changed = (prev is None
+                   or prev.detected != msg.detected
+                   or prev.in_hit_area != msg.in_hit_area
+                   or prev.decoded != msg.decoded)
+        now = time.time()
+        if changed or (now - self._kamikaze_emit_stamp) >= 0.2:
+            self._kamikaze_emit_stamp = now
+            self._emit({"type": "kamikaze", "data": self._kamikaze_dict(msg)})
+
+    @staticmethod
+    def _kamikaze_dict(msg: Optional[KamikazeStatus]) -> Optional[dict]:
+        if msg is None:
+            return None
+        return {
+            "detected": bool(msg.detected),
+            "in_hit_area": bool(msg.in_hit_area),
+            "decoded": bool(msg.decoded),
+            "qr_text": msg.qr_text,
+            "error_x": round(msg.error_x, 3),
+            "error_y": round(msg.error_y, 3),
+            "frame_width": int(msg.frame_width),
+            "frame_height": int(msg.frame_height),
+            "stamp": time.time(),
+        }
+
     def _on_statustext(self, msg: StatusText):
         self._emit({
             "type": "statustext",
@@ -529,6 +640,7 @@ class MenaraNode(Node):
                 self._state, self._navsat, self._vfr, self._battery,
                 self._home, self._waypoints)
             rel_alt, heading, last = self._rel_alt, self._heading, self._last_telemetry_stamp
+            kamikaze = self._kamikaze_status
 
         now = time.time()
         position = None
@@ -571,6 +683,7 @@ class MenaraNode(Node):
             "battery": battery,
             "home": home_d,
             "mission": self._mission_dict(wps),
+            "kamikaze": self._kamikaze_dict(kamikaze),
             "telemetry_age": round(now - last, 2) if last else None,
             "stamp": now,
         }

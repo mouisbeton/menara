@@ -152,8 +152,25 @@ body {
 .map-pane { flex: 1; min-width: 0; position: relative; }
 .map { height: 100%; width: 100%; background: var(--inset); }
 
+.cursor-coords {
+  position: absolute;
+  left: 10px;
+  bottom: 10px;
+  z-index: 1000;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: #fff;
+  background: rgba(0, 0, 0, 0.55);
+  padding: 3px 7px;
+  border-radius: 4px;
+  pointer-events: none;
+}
+
 .side {
-  width: 430px;
+  /* Wider right column so the camera widget (100% width, 16:9) and the control
+     panel get more room. Responsive: grows on large monitors toward a ~636px-wide
+     camera frame (>=640 px source shown near 1:1) while still fitting laptops. */
+  width: clamp(460px, 32vw, 660px);
   border-left: 1px solid var(--line);
   background: var(--surface);
   display: flex;
@@ -240,7 +257,7 @@ body {
 .section-label .muted { text-transform: none; letter-spacing: 0; }
 
 /* ---- buttons ---- */
-.panel button:not(.icon-btn), .toolbar button:not(.icon-btn) {
+.panel button:not(.icon-btn):not(.seg-btn), .toolbar button:not(.icon-btn):not(.seg-btn) {
   font-family: var(--sans);
   font-size: 12px;
   font-weight: 500;
@@ -252,8 +269,8 @@ body {
   cursor: pointer;
   transition: border-color 0.12s, background 0.12s, color 0.12s;
 }
-.panel button:not(.icon-btn):hover:not(:disabled),
-.toolbar button:not(.icon-btn):hover:not(:disabled) {
+.panel button:not(.icon-btn):not(.seg-btn):hover:not(:disabled),
+.toolbar button:not(.icon-btn):not(.seg-btn):hover:not(:disabled) {
   border-color: var(--signal);
   color: var(--signal);
   background: var(--signal-soft);
@@ -308,9 +325,23 @@ body {
   font-family: var(--mono); font-size: 11px; color: var(--ink-2);
 }
 
-/* ---- fly view: single screen, no scroll ---- */
-.panel-fly { overflow: hidden; display: flex; flex-direction: column; padding: 12px; }
-.fly { flex: 1; display: flex; flex-direction: column; gap: 10px; min-height: 0; }
+/* ---- kamikaze QR-dive status ---- */
+.kmk { background: var(--panel-2, #f6f8fb); border-color: var(--line); }
+.kmk-stale { opacity: 0.55; }
+.kmk-pills { display: flex; gap: 6px; flex-wrap: wrap; }
+.kmk-pill {
+  font-family: var(--mono); font-size: 10px; font-weight: 600;
+  letter-spacing: 0.04em; padding: 2px 7px; border-radius: 999px;
+  border: 1px solid transparent;
+}
+.kmk-on { background: var(--ok-soft); color: var(--ok); border-color: #bfe2ce; }
+.kmk-off { background: var(--panel, #eef1f5); color: var(--muted); border-color: var(--line); }
+
+/* ---- fly view: fits one screen when tall enough, scrolls when not ---- */
+.panel-fly { overflow-y: auto; overflow-x: hidden; display: flex; flex-direction: column; padding: 12px; }
+/* flex-grow fills the column when content is short; flex-shrink 0 lets it grow
+   past the panel (instead of squashing the controls) so .panel-fly scrolls. */
+.fly { flex: 1 0 auto; display: flex; flex-direction: column; gap: 10px; min-height: 0; }
 .fly > .control, .fly > .behavior { border-top: 1px solid var(--line); padding-top: 10px; }
 
 /* Camera sits between instruments and controls. Lock the frame to 16:9 so a

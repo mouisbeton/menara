@@ -1,7 +1,5 @@
-import type { ActionState } from "../api/types";
-import { useStore } from "../state/store";
-
-const RUNNING: ActionState[] = ["sending", "accepted", "executing", "feedback", "canceling"];
+import { useMemo } from "react";
+import { runningActions, targetAction, useStore } from "../state/store";
 
 function num(v: number | string | undefined): number | null {
   return typeof v === "number" ? v : null;
@@ -13,16 +11,20 @@ export default function HudBar() {
   const v = useStore((s) => s.vehicle);
   const wsConnected = useStore((s) => s.wsConnected);
   const link = useStore((s) => s.link);
-  const action = useStore((s) => s.action);
-  const actionRunning = action != null && RUNNING.includes(action.state);
-  const fb = action?.feedback;
+  const actionsMap = useStore((s) => s.actions);
+  const running = useMemo(() => runningActions(actionsMap), [actionsMap]);
+  const tgtAction = useMemo(() => targetAction(actionsMap), [actionsMap]);
+  const actionRunning = running.length > 0;
+  // Prefer the action carrying target geometry for the headline chip so the
+  // strip stays stable when several actions run at once.
+  const primary = tgtAction ?? running[0] ?? null;
 
   const stale = v?.telemetry_age != null && v.telemetry_age > 3;
   const linkClass = !wsConnected || stale ? "chip chip-bad" : v?.connected ? "chip chip-ok" : "chip chip-bad";
   const linkText = !wsConnected ? "NO BACKEND" : stale ? `STALE ${v?.telemetry_age?.toFixed(0)}s` : v?.connected ? "FCU LINK" : "NO FCU";
 
-  const tgt = num(fb?.distance_to_target_m);
-  const brg = num(fb?.bearing_to_target_deg);
+  const tgt = num(tgtAction?.feedback?.distance_to_target_m);
+  const brg = num(tgtAction?.feedback?.bearing_to_target_deg);
 
   return (
     <div className="statusbar">
@@ -35,12 +37,12 @@ export default function HudBar() {
       <span className={`chip ${v?.armed ? "chip-bad" : "chip-ok"}`}>{v?.armed ? "ARMED" : "DISARMED"}</span>
       <span className="chip chip-mode">{v?.mode || "—"}</span>
 
-      {actionRunning && (
+      {actionRunning && primary && (
         <span className="status-action">
-          <span className="chip chip-run">{action!.name}</span>
+          <span className="chip chip-run">{primary.name}</span>
           {tgt != null && <span className="status-metric">TGT {tgt.toFixed(0)}<i>m</i></span>}
           {brg != null && <span className="status-metric">BRG {brg.toFixed(0)}<i>°</i></span>}
-          {typeof fb?.status === "string" && <span className="status-metric">{fb.status}</span>}
+          {typeof primary.feedback?.status === "string" && <span className="status-metric">{primary.feedback.status}</span>}
         </span>
       )}
     </div>

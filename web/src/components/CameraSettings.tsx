@@ -16,6 +16,7 @@ export default function CameraSettings({ onDone }: { onDone?: () => void }) {
   const [fps, setFps] = useState(cam?.fps ?? 15);
   const [go2rtc, setGo2rtc] = useState(cam?.go2rtc_url ?? "");
   const [stream, setStream] = useState(cam?.stream_name ?? "cam");
+  const [player, setPlayer] = useState<"webrtc" | "mjpeg">(cam?.player ?? "webrtc");
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
 
@@ -30,6 +31,7 @@ export default function CameraSettings({ onDone }: { onDone?: () => void }) {
         fps: Number(fps),
         go2rtc_url: go2rtc.trim(),
         stream_name: stream.trim(),
+        player,
       });
       const cfg = await api.config();
       setConfig(cfg);
@@ -75,6 +77,22 @@ export default function CameraSettings({ onDone }: { onDone?: () => void }) {
       <label className="field-row"><span>Stream name</span>
         <input value={stream} onChange={(e) => setStream(e.target.value)} placeholder="cam" />
       </label>
+
+      <label className="field-row"><span>Player</span>
+        <div className="seg">
+          <button className={player === "webrtc" ? "seg-btn active" : "seg-btn"} onClick={() => setPlayer("webrtc")}>
+            WebRTC
+          </button>
+          <button className={player === "mjpeg" ? "seg-btn active" : "seg-btn"} onClick={() => setPlayer("mjpeg")}>
+            MJPEG
+          </button>
+        </div>
+      </label>
+      <div className="note">
+        {player === "webrtc"
+          ? "Low-latency WebRTC/UDP. Needs an H.264 (WebRTC-capable) stream."
+          : "For MJPEG-only sources (e.g. rpicam-vid on a Pi 5, no H.264 encoder). Higher latency/bandwidth — best on LAN."}
+      </div>
 
       <div className="toolbar">
         <button className="primary" disabled={busy} onClick={save}>Save</button>

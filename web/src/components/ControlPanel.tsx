@@ -15,6 +15,7 @@ export default function ControlPanel({ compact = false }: { compact?: boolean })
   const [alt, setAlt] = useState(50);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<{ text: string; ok: boolean } | null>(null);
+  const [jumpTo, setJumpTo] = useState("");
 
   const run = async (label: string, fn: () => Promise<unknown>) => {
     setBusy(true);
@@ -33,6 +34,14 @@ export default function ControlPanel({ compact = false }: { compact?: boolean })
     const arm = !(v?.armed ?? false);
     if (!window.confirm(`${arm ? "ARM" : "DISARM"} the vehicle?`)) return;
     run(arm ? "Arm" : "Disarm", () => api.vehicle.arm(arm));
+  };
+
+  const missionCount = v?.mission.count ?? 0;
+  const jumpSeq = Number(jumpTo);
+  const jumpValid = Number.isInteger(jumpSeq) && jumpSeq >= 1 && jumpSeq <= missionCount;
+  const onJump = () => {
+    if (!jumpValid) return;
+    run(`Jump to #${jumpSeq}`, () => api.mission.setCurrent(jumpSeq - 1));
   };
 
   return (
@@ -58,6 +67,13 @@ export default function ControlPanel({ compact = false }: { compact?: boolean })
           value={alt} onChange={(e) => setAlt(Number(e.target.value))} />
         <button className="mini" disabled={busy || blocked} onClick={() => run("Takeoff", () => api.vehicle.takeoff(alt))}>Takeoff</button>
         <button className="mini" disabled={busy || blocked} onClick={() => run("Land", () => api.vehicle.land())}>Land</button>
+      </div>
+      <div className="ctl-row">
+        <input className="alt-in" type="number" title="Mission item # to jump to"
+          min={1} max={missionCount || undefined} placeholder="WP #"
+          value={jumpTo} onChange={(e) => setJumpTo(e.target.value)}
+          onKeyDown={(e) => e.key === "Enter" && onJump()} />
+        <button className="mini" disabled={busy || blocked || !jumpValid} onClick={onJump}>Jump to WP</button>
       </div>
 
       {msg && <div className={msg.ok ? "note note-ok" : "note note-bad"}>{msg.text}</div>}
