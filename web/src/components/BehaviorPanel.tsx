@@ -79,6 +79,11 @@ export default function BehaviorPanel({ compact = false }: { compact?: boolean }
   const blocked = !wsConnected || linkLost;
   const flyHere = useStore((s) => s.flyHere);
   const setFlyHere = useStore((s) => s.setFlyHere);
+  const flyHereStatus = useStore((s) => s.flyHereStatus);
+  const kamikazeAim = useStore((s) => s.kamikazeAim);
+  const setKamikazeAim = useStore((s) => s.setKamikazeAim);
+  const cancelKamikazeAim = useStore((s) => s.cancelKamikazeAim);
+  const qr = useStore((s) => s.server.qr);
   const [team, setTeam] = useState(2);
   const [navLat, setNavLat] = useState(0);
   const [navLon, setNavLon] = useState(0);
@@ -113,7 +118,17 @@ export default function BehaviorPanel({ compact = false }: { compact?: boolean }
       <KamikazeStatus />
       <div className="ctl-row">
         <button className="mini" disabled={busy || blocked} onClick={() => run("Fighter", () => api.actions.behavior("fighter"))}>Fighter</button>
-        <button className="mini" disabled={busy || blocked} onClick={() => run("Kamikaze BT", () => api.actions.behavior("kamikaze"))}>Kamikaze</button>
+        {/* Kamikaze arms a one-click aim on the map: the QR is static, so only
+            the run-in direction is chosen. KamikazeAimLayer sends the goal. */}
+        <button className={kamikazeAim.armed ? "mini toggle on" : "mini"}
+          disabled={busy || blocked || kamikazeAim.busy || !qr}
+          title={qr ? "Arm, then click the side the dive should approach the QR from"
+                    : "No QR position from the competition server yet"}
+          onClick={() => (kamikazeAim.armed
+            ? cancelKamikazeAim()
+            : setKamikazeAim({ armed: true, cursor: null, status: null }))}>
+          {kamikazeAim.armed ? "Click side…" : "Kamikaze"}
+        </button>
         <span className="ctl-div" />
         <input className="team-in" type="number" title="Chase target team #"
           value={team} onChange={(e) => setTeam(Number(e.target.value))} />
@@ -123,8 +138,8 @@ export default function BehaviorPanel({ compact = false }: { compact?: boolean }
       </div>
 
       <div className="ctl-row">
-        <button className={flyHere.armed ? "mini primary" : "mini"} disabled={blocked}
-          title="Arm, then click the map to send a GUIDED goal there"
+        <button className={flyHere.armed ? "mini primary" : "mini"} disabled={blocked || v?.mode !== "GUIDED"}
+          title={v?.mode !== "GUIDED" ? "Switch to GUIDED first" : "Arm, then click the map to send a GUIDED goal there"}
           onClick={() => setFlyHere({ armed: !flyHere.armed })}>
           {flyHere.armed ? "Click map…" : "Fly here"}
         </button>
@@ -138,6 +153,19 @@ export default function BehaviorPanel({ compact = false }: { compact?: boolean }
         <span className="unit">% thr</span>
         {flyHere.armed && <span className="hint">click a point on the map</span>}
       </div>
+      {flyHereStatus && (
+        <div className={flyHereStatus.ok ? "note note-ok" : "note note-bad"}>{flyHereStatus.text}</div>
+      )}
+      {kamikazeAim.armed && (
+        <div className="note note-run">
+          Kamikaze: click the side the dive should approach the QR from (Esc cancels)
+        </div>
+      )}
+      {kamikazeAim.status && (
+        <div className={kamikazeAim.status.ok ? "note note-ok" : "note note-bad"}>
+          {kamikazeAim.status.text}
+        </div>
+      )}
 
       <details className="more">
         <summary>Navigate / kamikaze coordinate</summary>

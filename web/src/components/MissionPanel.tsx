@@ -3,7 +3,7 @@ import { api } from "../api/client";
 import type { MissionMeta, Waypoint } from "../api/types";
 import { useStore } from "../state/store";
 import { downloadWPL, fromWPL } from "../mission/wpl";
-import { specFor } from "../mission/commandSpec";
+import { REQUIRED_FRAME, specFor } from "../mission/commandSpec";
 
 export default function MissionPanel() {
   const draft = useStore((s) => s.missionDraft);
@@ -105,7 +105,14 @@ export default function MissionPanel() {
                 <td>
                   <select
                     value={w.command}
-                    onChange={(e) => updateWaypoint(i, { command: Number(e.target.value) })}
+                    onChange={(e) => {
+                      // Some commands only encode correctly under a specific
+                      // frame (NAV_SCRIPT_TIME needs MAV_FRAME_MISSION), so the
+                      // frame follows the command instead of being left stale.
+                      const command = Number(e.target.value);
+                      const frame = REQUIRED_FRAME[command];
+                      updateWaypoint(i, frame != null ? { command, frame } : { command });
+                    }}
                   >
                     {meta
                       ? Object.entries(meta.commands).map(([id, name]) => (

@@ -6,6 +6,8 @@ import { useStore } from "../state/store";
 import MissionLayer from "./MissionLayer";
 import ServerLayers from "./ServerLayers";
 import FlyHereLayer from "./FlyHereLayer";
+import AutolandLayer from "./AutolandLayer";
+import KamikazeAimLayer from "./KamikazeAimLayer";
 import PlannedPathLayer from "./PlannedPathLayer";
 
 // Sim home (also the sensible default map center for the competition field).
@@ -66,6 +68,8 @@ export default function MapView() {
       <MissionLayer />
       <PlannedPathLayer />
       <FlyHereLayer />
+      <AutolandLayer />
+      <KamikazeAimLayer />
       <CursorCoords />
 
       {trail.length > 1 && <Polyline positions={trail} pathOptions={{ color: "#1e7bff", weight: 2, opacity: 0.75 }} />}

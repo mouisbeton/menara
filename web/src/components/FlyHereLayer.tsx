@@ -28,6 +28,7 @@ export default function FlyHereLayer() {
   const setFlyHere = useStore((s) => s.setFlyHere);
   const navTarget = useStore((s) => s.navTarget);
   const setNavTarget = useStore((s) => s.setNavTarget);
+  const setFlyHereStatus = useStore((s) => s.setFlyHereStatus);
 
   const map = useMapEvents({
     click(e) {
@@ -40,11 +41,19 @@ export default function FlyHereLayer() {
       api.actions
         .navigate(lat, lng, flyHere.alt, flyHere.throttle > 0 ? flyHere.throttle : -1)
         .then((res) => {
-          if (res && typeof res === "object" && (res as { success?: boolean }).success === false) {
+          const ok = !(res && typeof res === "object" &&
+                       (res as { success?: boolean }).success === false);
+          if (!ok) {
             setNavTarget(null);
+            setFlyHereStatus({ ok: false, text: "FCU rejected the goto (success=false)" });
+          } else {
+            setFlyHereStatus({ ok: true, text: `goto sent: ${lat.toFixed(6)}, ${lng.toFixed(6)} @ ${flyHere.alt} m` });
           }
         })
-        .catch(() => setNavTarget(null));
+        .catch((e) => {
+          setNavTarget(null);
+          setFlyHereStatus({ ok: false, text: `goto FAILED: ${e instanceof Error ? e.message : String(e)}` });
+        });
     },
   });
 

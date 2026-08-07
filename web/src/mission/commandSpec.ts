@@ -3,7 +3,11 @@
 // param1..4 for other purposes and must NOT be plotted at their (0,0) x/y.
 // Field meanings follow the MAVLink MAV_CMD spec / ArduPilot mission docs.
 
-export type ParamKey = "param1" | "param2" | "param3" | "param4" | "alt";
+// `lat` and `lon` are in here because NAV_SCRIPT_TIME carries two small INTEGERS
+// in the MAVLink x/y fields (AP_Mission.cpp:1384), not a position. They are the
+// only way to reach arg3/arg4 from the params table.
+export type ParamKey =
+  | "param1" | "param2" | "param3" | "param4" | "alt" | "lat" | "lon";
 
 export interface ParamField {
   key: ParamKey;
@@ -35,7 +39,26 @@ export const COMMAND_SPECS: Record<number, CommandSpec> = {
       { key: "param3", label: "Throttle %" },
     ],
   }, // DO_CHANGE_SPEED
+
+  // NAV_SCRIPT_TIME. hasCoord is false and that is the load-bearing part: with
+  // the default spec this item gets plotted at (arg3, arg4) as if those were
+  // degrees, and one drag on that marker overwrites arg3.
+  42702: {
+    hasCoord: false,
+    params: [
+      { key: "param1", label: "Script cmd #" },
+      { key: "param2", label: "Timeout s" },
+      { key: "lat", label: "arg3 (target WP #)" },
+      { key: "lon", label: "arg4" },
+    ],
+  },
 };
+
+// Frame the item must carry, when the command constrains it. NAV_SCRIPT_TIME
+// needs MAV_FRAME_MISSION (2): mavros scales x/y by encode_factor(frame), which
+// is 1.0 only for that frame — under GLOBAL_REL_ALT arg3 transmits as
+// arg3 * 1e7 and truncates to garbage in the firmware's int16_t.
+export const REQUIRED_FRAME: Record<number, number> = { 42702: 2 };
 
 const DEFAULT_SPEC: CommandSpec = { hasCoord: true, params: [] };
 

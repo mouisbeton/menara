@@ -75,6 +75,39 @@ export function newWaypoint(lat: number, lon: number, alt = 50): Waypoint {
 const TRAIL_MAX = 600; // ~2 min of 5 Hz points
 const LOG_MAX = 300;
 
+// Autoland placement is a two-click gesture on the map:
+//   idle -> touchdown (click the aim point) -> direction (click the side the
+//   approach comes from) -> pushed.
+export type LandStage = "idle" | "touchdown" | "direction";
+
+export interface LandPlan {
+  stage: LandStage;
+  touchdown: [number, number] | null;
+  cursor: [number, number] | null;
+  busy: boolean;
+  status: { ok: boolean; text: string } | null;
+}
+
+const LAND_PLAN_IDLE: LandPlan = {
+  stage: "idle",
+  touchdown: null,
+  cursor: null,
+  busy: false,
+  status: null,
+};
+
+// Kamikaze run-in aiming. Unlike autoland there is no point to pick — the QR is
+// static and comes from the competition server — so this is one click for the
+// direction alone: click the side the aircraft should approach from.
+export interface KamikazeAim {
+  armed: boolean;
+  cursor: [number, number] | null;
+  busy: boolean;
+  status: { ok: boolean; text: string } | null;
+}
+
+const KAMIKAZE_AIM_IDLE: KamikazeAim = { armed: false, cursor: null, busy: false, status: null };
+
 interface AppState {
   wsConnected: boolean;
   vehicle: VehicleStatus | null;
@@ -109,6 +142,19 @@ interface AppState {
   // The last GUIDED target sent from the map, shown as a marker until the
   // navigate action finishes.
   navTarget: [number, number] | null;
+  // Result of the last "fly here" goto, shown beside the button so a
+  // rejected/failed request isn't silently discarded.
+  flyHereStatus: { ok: boolean; text: string } | null;
+
+  // Autoland placement: "Land" arms it, then two map clicks (touchdown, then a
+  // point on the side the aircraft approaches from) define the approach.
+  // `cursor` is the live mouse position that the rubber-band line follows while
+  // picking the direction.
+  landPlan: LandPlan;
+
+  // Kamikaze run-in aiming: "Kamikaze" arms it, one map click sets the side the
+  // dive approaches the QR from and starts the behaviour with that heading.
+  kamikazeAim: KamikazeAim;
 
   // Chase Dubins jamming-avoidance path (lat/lon). Empty when no chase is
   // actively routing around a jamming zone.
@@ -130,6 +176,13 @@ interface AppState {
   setMissionEdit: (v: boolean) => void;
   setFlyHere: (patch: Partial<{ armed: boolean; alt: number; throttle: number }>) => void;
   setNavTarget: (t: [number, number] | null) => void;
+  setFlyHereStatus: (s: { ok: boolean; text: string } | null) => void;
+  setLandPlan: (patch: Partial<LandPlan>) => void;
+  // Back to idle but keeping `status`, so the result of the push it just made
+  // stays on screen after the gesture ends.
+  cancelLandPlan: () => void;
+  setKamikazeAim: (patch: Partial<KamikazeAim>) => void;
+  cancelKamikazeAim: () => void;
 }
 
 export const useStore = create<AppState>((set) => ({
@@ -148,6 +201,9 @@ export const useStore = create<AppState>((set) => ({
   missionEdit: false,
   flyHere: { armed: false, alt: 50, throttle: 0 },
   navTarget: null,
+  flyHereStatus: null,
+  landPlan: LAND_PLAN_IDLE,
+  kamikazeAim: KAMIKAZE_AIM_IDLE,
   plannedPath: [],
   kamikaze: null,
 
@@ -170,6 +226,13 @@ export const useStore = create<AppState>((set) => ({
   setMissionEdit: (v) => set({ missionEdit: v }),
   setFlyHere: (patch) => set((s) => ({ flyHere: { ...s.flyHere, ...patch } })),
   setNavTarget: (t) => set({ navTarget: t }),
+  setFlyHereStatus: (s) => set({ flyHereStatus: s }),
+  setLandPlan: (patch) => set((s) => ({ landPlan: { ...s.landPlan, ...patch } })),
+  cancelLandPlan: () =>
+    set((s) => ({ landPlan: { ...LAND_PLAN_IDLE, status: s.landPlan.status } })),
+  setKamikazeAim: (patch) => set((s) => ({ kamikazeAim: { ...s.kamikazeAim, ...patch } })),
+  cancelKamikazeAim: () =>
+    set((s) => ({ kamikazeAim: { ...KAMIKAZE_AIM_IDLE, status: s.kamikazeAim.status } })),
 
   ingest: (event) =>
     set((s) => {

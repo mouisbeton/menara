@@ -26,11 +26,14 @@ function MissionLayerInner() {
   const addWaypoint = useStore((s) => s.addWaypoint);
   const updateWaypoint = useStore((s) => s.updateWaypoint);
   const flyHereArmed = useStore((s) => s.flyHere.armed);
+  const landing = useStore((s) => s.landPlan.stage !== "idle");
+  const aiming = useStore((s) => s.kamikazeAim.armed);
 
   useMapEvents({
     click(e) {
-      // "Fly here" takes the click when armed, so it never also adds a waypoint.
-      if (edit && !flyHereArmed) addWaypoint(e.latlng.lat, e.latlng.lng);
+      // "Fly here", autoland placement and kamikaze aiming take the click when
+      // active, so a click meant for them never also adds a waypoint.
+      if (edit && !flyHereArmed && !landing && !aiming) addWaypoint(e.latlng.lat, e.latlng.lng);
     },
   });
 

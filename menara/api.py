@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from pathlib import Path
 from typing import Optional
 
@@ -29,6 +30,7 @@ async def _svc(fn, *args):
     try:
         return await asyncio.to_thread(fn, *args)
     except Exception as exc:  # TimeoutError and anything the call raises
+        logging.getLogger("menara").warning("service call %s failed: %s", getattr(fn, "__name__", fn), exc)
         return JSONResponse({"error": str(exc)}, status_code=504)
 
 
@@ -188,7 +190,11 @@ def create_app(node, cfg, hub: Hub, web_dir: Optional[str] = None) -> FastAPI:
 
     @app.post("/api/actions/behavior")
     async def action_behavior(payload: dict = Body(...)):
-        return await _act(node.start_behavior, str(payload.get("command", "")))
+        # approach_heading_deg (kamikaze only): forces the dive run-in heading.
+        # Absent/null hands it back to the node's automatic choice.
+        heading = payload.get("approach_heading_deg")
+        return await _act(node.start_behavior, str(payload.get("command", "")),
+                          None if heading is None else float(heading))
 
     @app.post("/api/actions/chase")
     async def action_chase(payload: dict = Body(...)):

@@ -33,6 +33,8 @@ from biti.action import Command
 from gece_es.action import StartChase, StartKamikaze
 from gece_es.msg import KamikazeStatus
 from action_msgs.srv import CancelGoal
+from rcl_interfaces.srv import SetParameters
+from rcl_interfaces.msg import Parameter as RclParameter, ParameterValue, ParameterType
 
 from menara import missions
 
@@ -44,6 +46,13 @@ EventSink = Callable[[dict], None]
 ACTION_BEHAVIOR = "execute_behavior"
 ACTION_CHASE = "start_chase"
 ACTION_KAMIKAZE = "start_kamikaze"
+
+# bacok's kamikaze action server. The GCS forces its dive run-in heading through
+# this node's parameters: the heading cannot ride the StartKamikaze goal, because
+# on the Kamikaze-behaviour path it is biti's behaviour tree — not this backend —
+# that builds the goal.
+KAMIKAZE_NODE = "kamikaze_node"
+KAMIKAZE_HEADING_PARAM = "kamikaze.approach_heading_deg"
 
 # Latched (transient-local) QoS: mavros publishes the mission list this way so a
 # late subscriber still receives the current waypoints.
@@ -163,6 +172,10 @@ class MenaraNode(Node):
                                      callback_group=self._act_group)
             for name in (ACTION_BEHAVIOR, ACTION_CHASE, ACTION_KAMIKAZE)
         }
+        self.cli_kamikaze_params = self.create_client(
+            SetParameters, f"/{KAMIKAZE_NODE}/set_parameters",
+            callback_group=self._svc_group)
+
         # Actions tracked per name so independent servers (a running behavior +
         # a chase goal) coexist instead of blocking each other.
         self._action_lock = threading.Lock()
@@ -170,6 +183,11 @@ class MenaraNode(Node):
         # Monotonic token stamped on each goal so a stale result/feedback callback
         # (e.g. from a preempted goal) can't clobber a newer goal in the same slot.
         self._action_seq = 0
+
+        # Autoland revert: latched once the aircraft reaches a generated approach
+        # while armed, acted on when it disarms. See _autoland_watch().
+        self._autoland_reached = False
+        self._autoland_restoring = False
 
         # ~5 Hz telemetry push to the web layer.
         self.create_timer(0.2, self._push_telemetry)
@@ -424,9 +442,31 @@ class MenaraNode(Node):
         with self._action_lock:
             self._actions.pop(name, None)
 
-    def start_behavior(self, command: str) -> dict:
+    def set_kamikaze_heading(self, heading_deg: float, timeout: float = 5.0) -> dict:
+        """Force the dive run-in heading (entry->QR compass bearing) on bacok's
+        kamikaze node, or hand it back to the automatic jamming-aware search with
+        a negative value. Written immediately before the goal; the node re-reads
+        this parameter at goal time rather than on its 5 s refresh timer, so the
+        write cannot be raced by the start that follows it."""
+        req = SetParameters.Request()
+        req.parameters = [RclParameter(
+            name=KAMIKAZE_HEADING_PARAM,
+            value=ParameterValue(type=ParameterType.PARAMETER_DOUBLE,
+                                 double_value=float(heading_deg)))]
+        res = self._call(self.cli_kamikaze_params, req, timeout)
+        ok = bool(res.results and res.results[0].successful)
+        return {"success": ok, "heading_deg": float(heading_deg),
+                "reason": (res.results[0].reason if res.results else "no result")}
+
+    def start_behavior(self, command: str, approach_heading_deg: Optional[float] = None) -> dict:
         if command not in ("fighter", "kamikaze"):
             raise ValueError("command must be 'fighter' or 'kamikaze'")
+        # The run-in heading is set BEFORE the goal, and always when starting
+        # kamikaze — passing None writes -1 (auto) so a heading chosen for an
+        # earlier dive can never silently steer this one.
+        if command == "kamikaze":
+            self.set_kamikaze_heading(-1.0 if approach_heading_deg is None
+                                      else float(approach_heading_deg))
         # Fighter and Kamikaze are the same action (execute_behavior) with a
         # different command, so switching between them must preempt the running
         # one first — the dashboard buttons should swap instantly.
@@ -467,6 +507,14 @@ class MenaraNode(Node):
         If `throttle` is > 0, a follow-up MAV_CMD_DO_CHANGE_SPEED sets the cruise
         throttle to that percentage so the plane's speed is driven by throttle
         rather than the default airspeed target (see set_throttle_pct)."""
+        # bacok streams DO_REPOSITION at ~3.6 Hz while a behavior is active; a
+        # one-shot goto is overwritten within ~0.3 s. Refuse rather than lie.
+        with self._action_lock:
+            running = list(self._actions.keys())
+        if running:
+            raise RuntimeError(
+                f"a behavior is running ({', '.join(running)}); cancel it before "
+                "using Fly here, or it will be overwritten in ~0.3 s")
         req = CommandInt.Request()
         req.broadcast = False
         req.frame = self._FRAME_GLOBAL_REL_ALT_INT
@@ -626,6 +674,71 @@ class MenaraNode(Node):
 
     def _push_telemetry(self):
         self._emit({"type": "telemetry", "data": self.status()})
+        self._autoland_watch()
+
+    # --- autoland revert ------------------------------------------------------
+    def _autoland_watch(self) -> None:
+        """Once a generated autoland approach has been flown and the aircraft is
+        down, put the mission back the way it was by stripping the appended tail.
+
+        Deliberately gated on DISARM: rewriting the mission while the aircraft is
+        still flying the approach in AUTO is the one moment this must never
+        happen. The latch also requires having actually reached the approach, so
+        pushing a landing and then disarming on the ramp does not silently undo
+        it.
+        """
+        with self._lock:
+            wps, state = self._waypoints, self._state
+        if wps is None or state is None:
+            return
+
+        items = list(wps.waypoints)
+        if not missions.ends_with_generated_approach(items):
+            # No tail: already reverted, or never placed. Disarm the latch so a
+            # later approach starts from a clean slate.
+            self._autoland_reached = False
+            return
+
+        approach_start = len(items) - missions.AUTOLAND_LENGTH
+        if state.armed:
+            if int(wps.current_seq) >= approach_start:
+                self._autoland_reached = True
+            return
+
+        if self._autoland_reached and not self._autoland_restoring:
+            self._autoland_restoring = True
+            # Off the executor thread: _call() blocks until the executor
+            # completes the future, which would deadlock inside a timer callback.
+            threading.Thread(target=self._restore_after_autoland, daemon=True,
+                             name="autoland-restore").start()
+
+    def _restore_after_autoland(self) -> None:
+        try:
+            with self._lock:
+                wps = self._waypoints
+            items = list(wps.waypoints) if wps is not None else []
+            # Re-check on this thread: the mission may have changed since the
+            # watcher decided, and stripping the wrong six items is destructive.
+            if not missions.ends_with_generated_approach(items):
+                return
+            base = items[:-missions.AUTOLAND_LENGTH]
+            if base:
+                res = self.mission_push([missions.wp_to_dict(w) for w in base])
+                ok = bool(res.get("success"))
+            else:
+                # The approach was the whole mission; "original" was empty.
+                ok = bool(self.mission_clear().get("success"))
+            text = (f"Autoland done: mission reverted to {len(base)} items"
+                    if ok else "Autoland done: mission revert FAILED")
+            self.get_logger().info(text) if ok else self.get_logger().error(text)
+            self._emit({"type": "statustext", "severity": 6 if ok else 3,
+                        "level": "info" if ok else "error",
+                        "text": text, "stamp": time.time()})
+        except Exception as exc:                     # noqa: BLE001 — never kill the thread
+            self.get_logger().error(f"autoland revert failed: {exc}")
+        finally:
+            self._autoland_reached = False
+            self._autoland_restoring = False
 
     @staticmethod
     def _mission_dict(msg: Optional[WaypointList]) -> dict:

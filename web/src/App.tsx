@@ -5,28 +5,15 @@ import MissionPanel from "./components/MissionPanel";
 import FlyPanel from "./components/FlyPanel";
 import ServerPanel from "./components/ServerPanel";
 import CameraSettings from "./components/CameraSettings";
+import ConsoleWindow from "./components/ConsoleWindow";
 import { api, WsClient } from "./api/client";
 import { useStore } from "./state/store";
 
 // Few tabs on purpose. "Fly" is the monitor-and-control view (camera + control
-// + behavior together); "Mission" is planning; "Setup" is config + log.
+// + behavior together); "Mission" is planning; "Setup" is config. The message
+// log is not a tab — it floats over the map so it is readable while flying.
 const TABS = ["Fly", "Mission", "Setup"] as const;
 type Tab = (typeof TABS)[number];
-
-function Console() {
-  const log = useStore((s) => s.log);
-  return (
-    <div className="console">
-      {log.length === 0 && <div className="muted">No messages yet.</div>}
-      {log.map((e, i) => (
-        <div key={i} className={`log-line log-${e.level}`}>
-          <span className="log-lvl">{e.level}</span>
-          <span className="log-text">{e.text}</span>
-        </div>
-      ))}
-    </div>
-  );
-}
 
 export default function App() {
   const [tab, setTab] = useState<Tab>("Fly");
@@ -47,7 +34,7 @@ export default function App() {
     <div className="app">
       <header className="topbar">
         <div className="brand">
-          <span className="brand-mark" />
+          <img className="brand-mark" src="/lela.png" alt="LELA" />
           MIRAKSA
           <span className="brand-sub">GCS</span>
         </div>
@@ -70,6 +57,7 @@ export default function App() {
       <div className="body">
         <main className="map-pane">
           <MapView />
+          <ConsoleWindow />
         </main>
         <aside className="side">
           <div className={tab === "Fly" ? "panel panel-fly" : "panel"}>
@@ -82,11 +70,12 @@ export default function App() {
                 <ServerPanel />
                 <div className="section-label">Camera</div>
                 <CameraSettings />
-                <div className="section-label">Console</div>
-                <Console />
               </div>
             )}
           </div>
+          {/* Slot the message log portals into when docked; collapses away when
+              it is floating over the map instead. */}
+          <div className="side-dock" id="console-dock" />
         </aside>
       </div>
     </div>

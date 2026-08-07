@@ -50,8 +50,14 @@ export const api = {
     land: () => jsonFetch("/api/vehicle/land", { method: "POST" }),
   },
   actions: {
-    behavior: (command: "fighter" | "kamikaze") =>
-      jsonFetch("/api/actions/behavior", { method: "POST", body: JSON.stringify({ command }) }),
+    // approach_heading_deg (kamikaze only) forces the dive run-in heading, i.e.
+    // the compass bearing the aircraft flies from the entry point onto the QR.
+    // Omit it to let bacok pick the heading itself.
+    behavior: (command: "fighter" | "kamikaze", approach_heading_deg?: number) =>
+      jsonFetch("/api/actions/behavior", {
+        method: "POST",
+        body: JSON.stringify({ command, approach_heading_deg }),
+      }),
     chase: (target_team_number: number) =>
       jsonFetch("/api/actions/chase", { method: "POST", body: JSON.stringify({ target_team_number }) }),
     navigate: (lat: number, lon: number, alt: number, throttle = -1) =>
