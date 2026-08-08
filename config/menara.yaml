@@ -7,7 +7,8 @@
 prefix: plane1
 
 # Our team number (used to filter ourselves out of the combined-telemetry list).
-team_number: 1
+team_number: 52          # assigned by the referees; server_comm adopts the
+                         # authoritative value from the login response
 
 # Web server the dashboard is served on.
 host: 0.0.0.0

@@ -31,7 +31,8 @@ from mavros_msgs.srv import (WaypointPull, WaypointPush, WaypointClear, Waypoint
 
 from biti.action import Command
 from gece_es.action import StartChase, StartKamikaze
-from gece_es.msg import KamikazeStatus
+from gece_es.msg import (KamikazeStatus, TelemetryList, WaypointArray,
+                         Waypoint as GeceWaypoint)  # NOT mavros_msgs.Waypoint
 from action_msgs.srv import CancelGoal
 from rcl_interfaces.srv import SetParameters
 from rcl_interfaces.msg import Parameter as RclParameter, ParameterValue, ParameterType
@@ -188,6 +189,22 @@ class MenaraNode(Node):
         # while armed, acted on when it disarms. See _autoland_watch().
         self._autoland_reached = False
         self._autoland_restoring = False
+
+        # --- competition-server feeds, via ROS ---
+        # These used to be polled over HTTP by server_client.py. They cannot be:
+        # adversary positions come back ONLY in the telemetry POST response, and
+        # only server_comm may send that (one IP per team, 2 Hz cap). The
+        # endpoints the GCS polled — /api/combined_telemetry, /api/jamming_area,
+        # /api/qr_coordinate — do not exist on the real server at all.
+        gece_ns = "/" + config.prefix
+        self.create_subscription(WaypointArray, f"{gece_ns}/jamming_area",
+                                 self._on_jamming, 10)
+        self.create_subscription(TelemetryList,
+                                 f"{gece_ns}/adversary_telemetry_list",
+                                 self._on_adversaries, 10)
+        # Latched by server_comm, so a late-starting GCS gets the QR immediately.
+        self.create_subscription(GeceWaypoint, f"{gece_ns}/kamikaze_coordinate",
+                                 self._on_qr, _LATCHED)
 
         # ~5 Hz telemetry push to the web layer.
         self.create_timer(0.2, self._push_telemetry)
@@ -442,6 +459,41 @@ class MenaraNode(Node):
         with self._action_lock:
             self._actions.pop(name, None)
 
+    def _make_exclusive(self, keep: str) -> None:
+        """Stop every mission action EXCEPT `keep`.
+
+        execute_behavior, start_chase and start_kamikaze all command the same
+        aircraft, but they live on different servers, so `_preempt` — which only
+        cancels a goal of the SAME name — never saw across them. Pressing
+        Kamikaze and then Chase left kamikaze_node holding the mission in AUTO
+        while chase_node flew GUIDED, and the reverse left a dive running under a
+        chase. Cancel-all is used rather than the tracked handle because the
+        Fighter tree issues start_chase itself, so the backend often holds no
+        handle for the goal it needs to stop.
+
+        Called BEFORE the new goal is sent, so a behavior tree that starts its
+        own chase moments later is unaffected.
+        """
+        for name in self._cancel_clients:
+            if name == keep:
+                continue
+            client = self._cancel_clients[name]
+            try:
+                if not client.wait_for_service(timeout_sec=0.5):
+                    continue
+                res = self._call(client, CancelGoal.Request(), 2.0)
+                if res is not None and len(res.goals_canceling) > 0:
+                    self.get_logger().info(
+                        f"starting '{keep}': canceled {len(res.goals_canceling)} "
+                        f"goal(s) on '{name}'")
+                    self._emit_action(name, "canceling")
+            except Exception as exc:
+                self.get_logger().warn(f"exclusive cancel on '{name}' failed: {exc}")
+        with self._action_lock:
+            for name in list(self._actions):
+                if name != keep:
+                    self._actions.pop(name, None)
+
     def set_kamikaze_heading(self, heading_deg: float, timeout: float = 5.0) -> dict:
         """Force the dive run-in heading (entry->QR compass bearing) on bacok's
         kamikaze node, or hand it back to the automatic jamming-aware search with
@@ -458,9 +510,14 @@ class MenaraNode(Node):
         return {"success": ok, "heading_deg": float(heading_deg),
                 "reason": (res.results[0].reason if res.results else "no result")}
 
-    def start_behavior(self, command: str, approach_heading_deg: Optional[float] = None) -> dict:
+    def start_behavior(self, command: str, approach_heading_deg: Optional[float] = None,
+                       target_team_number: int = 0) -> dict:
         if command not in ("fighter", "kamikaze"):
             raise ValueError("command must be 'fighter' or 'kamikaze'")
+        # Fighter needs a target. biti rejects team 0, but catching it here gives
+        # the operator a readable error instead of a bare "goal rejected".
+        if command == "fighter" and int(target_team_number) <= 0:
+            raise ValueError("fighter needs a target_team_number")
         # The run-in heading is set BEFORE the goal, and always when starting
         # kamikaze — passing None writes -1 (auto) so a heading chosen for an
         # earlier dive can never silently steer this one.
@@ -469,10 +526,13 @@ class MenaraNode(Node):
                                       else float(approach_heading_deg))
         # Fighter and Kamikaze are the same action (execute_behavior) with a
         # different command, so switching between them must preempt the running
-        # one first — the dashboard buttons should swap instantly.
+        # one first — the dashboard buttons should swap instantly. A bare Chase
+        # started from the button lives on another server, so stop that too.
+        self._make_exclusive(ACTION_BEHAVIOR)
         self._preempt(ACTION_BEHAVIOR)
         goal = Command.Goal()
         goal.command = command
+        goal.target_team_number = int(target_team_number)
         return self._start_action(
             ACTION_BEHAVIOR, self.act_behavior, goal,
             lambda fb: {"status": fb.status},
@@ -481,7 +541,10 @@ class MenaraNode(Node):
     def start_chase(self, target_team_number: int) -> dict:
         # Preempt any chase we're still tracking so a re-press swaps target
         # instantly and a slot left dangling by a slow/never-arriving cancel
-        # result can't wedge on "already running; cancel it first".
+        # result can't wedge on "already running; cancel it first". Also stop a
+        # running Fighter/Kamikaze behavior: a bare chase under a dive fought
+        # kamikaze_node for the same aircraft.
+        self._make_exclusive(ACTION_CHASE)
         self._preempt(ACTION_CHASE)
         goal = StartChase.Goal()
         goal.target_team_number = int(target_team_number)
@@ -613,6 +676,40 @@ class MenaraNode(Node):
         with self._lock:
             self._waypoints = msg
         self._emit({"type": "mission", "data": self._mission_dict(msg)})
+
+    # --- competition-server feeds (from server_comm, not HTTP) ---
+
+    def _on_jamming(self, msg: WaypointArray):
+        # Wire name is HSS (air defence); the GCS vocabulary is "jamming".
+        areas = [{"id": int(w.id), "lat": float(w.latitude),
+                  "lon": float(w.longitude), "radius": float(w.radius)}
+                 for w in msg.waypoints]
+        self._emit({"type": "server", "data": {"kind": "jamming", "areas": areas}})
+
+    def _on_qr(self, msg: GeceWaypoint):
+        qr = None
+        if msg.latitude or msg.longitude:
+            qr = {"lat": float(msg.latitude), "lon": float(msg.longitude)}
+        self._emit({"type": "server", "data": {"kind": "qr", "qr": qr}})
+
+    def _on_adversaries(self, msg: TelemetryList):
+        # EVERY contact is forwarded, including stale ones, with its age. The
+        # chase planner filters on staleness because flying at a 6-hour-old fix
+        # (or at 0,0) is dangerous — but blanking a contact on the operator's map
+        # is worse than showing it greyed out, so the filtering decision belongs
+        # to the display, not to this bridge.
+        adversaries = [{
+            "team": int(t.team_number),
+            "lat": float(t.position.latitude),
+            "lon": float(t.position.longitude),
+            "alt": float(t.position.altitude),
+            "yaw": float(t.orientation.yaw),
+            "speed": float(t.speed),
+            "locking": False,          # peers do not report their lock state
+            "age_ms": int(t.time_difference),
+        } for t in msg.telemetries]
+        self._emit({"type": "server",
+                    "data": {"kind": "adversaries", "list": adversaries}})
 
     def _on_planned_path(self, msg: GeoPath):
         # An empty path means "clear" (chase disengaged or ended) — the frontend

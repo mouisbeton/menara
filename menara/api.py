@@ -193,8 +193,12 @@ def create_app(node, cfg, hub: Hub, web_dir: Optional[str] = None) -> FastAPI:
         # approach_heading_deg (kamikaze only): forces the dive run-in heading.
         # Absent/null hands it back to the node's automatic choice.
         heading = payload.get("approach_heading_deg")
+        # target_team_number (fighter only): which adversary to chase. Required —
+        # biti rejects a fighter goal with 0 rather than falling back to a
+        # hardcoded team.
         return await _act(node.start_behavior, str(payload.get("command", "")),
-                          None if heading is None else float(heading))
+                          None if heading is None else float(heading),
+                          int(payload.get("target_team_number", 0)))
 
     @app.post("/api/actions/chase")
     async def action_chase(payload: dict = Body(...)):

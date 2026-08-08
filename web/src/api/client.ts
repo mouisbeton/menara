@@ -53,10 +53,13 @@ export const api = {
     // approach_heading_deg (kamikaze only) forces the dive run-in heading, i.e.
     // the compass bearing the aircraft flies from the entry point onto the QR.
     // Omit it to let bacok pick the heading itself.
-    behavior: (command: "fighter" | "kamikaze", approach_heading_deg?: number) =>
+    // target_team_number is required for "fighter" and ignored by "kamikaze":
+    // biti rejects a fighter goal without one rather than chasing a default.
+    behavior: (command: "fighter" | "kamikaze", approach_heading_deg?: number,
+               target_team_number?: number) =>
       jsonFetch("/api/actions/behavior", {
         method: "POST",
-        body: JSON.stringify({ command, approach_heading_deg }),
+        body: JSON.stringify({ command, approach_heading_deg, target_team_number }),
       }),
     chase: (target_team_number: number) =>
       jsonFetch("/api/actions/chase", { method: "POST", body: JSON.stringify({ target_team_number }) }),

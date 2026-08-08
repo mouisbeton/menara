@@ -38,10 +38,20 @@ class ServerClient:
     # --- lifecycle ---
     async def start(self) -> None:
         self._running = True
+        # Only the health ping remains. The three data polls are gone:
+        #
+        #   /api/combined_telemetry  never existed on the real server (404). It
+        #       was a dummy-server convenience. Adversary positions come back
+        #       ONLY in the telemetry POST response, and only server_comm may
+        #       send that -- section 2 gives each team a single IP and section 7
+        #       caps telemetry at 2 Hz, so a second HTTP client here would mean
+        #       two sessions and a doubled rate.
+        #   /api/jamming_area        -> /api/hss_koordinatlari, already fetched
+        #   /api/qr_coordinate       -> /api/qr_koordinati,     by server_comm
+        #
+        # MenaraNode now subscribes to the ROS topics server_comm publishes and
+        # emits the same websocket events, so the frontend is unchanged.
         self._tasks = [
-            asyncio.create_task(self._poll("/api/jamming_area", self._emit_jamming, "jamming")),
-            asyncio.create_task(self._poll("/api/qr_coordinate", self._emit_qr, "qr")),
-            asyncio.create_task(self._poll("/api/combined_telemetry", self._emit_adversaries, "telemetry")),
             asyncio.create_task(self._poll_health()),
         ]
 
@@ -51,25 +61,13 @@ class ServerClient:
             t.cancel()
         await self._client.aclose()
 
-    # --- polling loops ---
-    async def _poll(self, path: str, emit, interval_key: str) -> None:
-        while self._running:
-            try:
-                resp = await self._client.get(self.base_url() + path)
-                resp.raise_for_status()
-                emit(resp.json())
-            except Exception:
-                # Connectivity is reported by the health loop; a single feed
-                # failure shouldn't spam errors.
-                pass
-            await asyncio.sleep(self._interval(interval_key, 3.0))
-
+    # --- health ping ---
     async def _poll_health(self) -> None:
         while self._running:
             url = self.base_url()
             t0 = time.perf_counter()
             try:
-                resp = await self._client.get(url + "/api/servertime")
+                resp = await self._client.get(url + "/api/sunucusaati")
                 resp.raise_for_status()
                 self._health = {
                     "ok": True, "url": url,
@@ -83,46 +81,6 @@ class ServerClient:
             await asyncio.sleep(self._interval("servertime", 5.0))
 
     # --- emit helpers (normalize referee shapes → GCS shapes) ---
-    def _emit_jamming(self, data) -> None:
-        areas = []
-        for a in data or []:
-            try:
-                areas.append({
-                    "id": int(a.get("id", 0)),
-                    "lat": float(a["latitude"]),
-                    "lon": float(a["longitude"]),
-                    "radius": float(a.get("radius", 0)),
-                })
-            except (KeyError, TypeError, ValueError):
-                continue
-        self.hub.publish({"type": "server", "data": {"kind": "jamming", "areas": areas}})
-
-    def _emit_qr(self, data) -> None:
-        qr = None
-        if data and data.get("qrLatitude") is not None and data.get("qrLongitude") is not None:
-            qr = {"lat": float(data["qrLatitude"]), "lon": float(data["qrLongitude"])}
-        self.hub.publish({"type": "server", "data": {"kind": "qr", "qr": qr}})
-
-    def _emit_adversaries(self, data) -> None:
-        own = int(self.cfg.get("team_number", default=1))
-        adversaries = []
-        for t in data or []:
-            if not t or t.get("team_number") in (None, own):
-                continue
-            try:
-                adversaries.append({
-                    "team": int(t.get("team_number")),
-                    "lat": float(t.get("uav_latitude", 0.0)),
-                    "lon": float(t.get("uav_longitude", 0.0)),
-                    "alt": float(t.get("uav_altitude", 0.0)),
-                    "yaw": float(t.get("uav_orientation", 0.0)),
-                    "speed": float(t.get("uav_speed", 0.0)),
-                    "locking": bool(t.get("uav_locking", False)),
-                })
-            except (TypeError, ValueError):
-                continue
-        self.hub.publish({"type": "server", "data": {"kind": "adversaries", "list": adversaries}})
-
     # --- on-demand proxy fetches (for REST endpoints) ---
     async def fetch(self, path: str):
         resp = await self._client.get(self.base_url() + path)

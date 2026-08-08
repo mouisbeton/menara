@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { api } from "../api/client";
 import type { ActionEventData, ActionState } from "../api/types";
 import { displayActions, RUNNING_ACTION_STATES, useStore } from "../state/store";
@@ -84,7 +84,11 @@ export default function BehaviorPanel({ compact = false }: { compact?: boolean }
   const setKamikazeAim = useStore((s) => s.setKamikazeAim);
   const cancelKamikazeAim = useStore((s) => s.cancelKamikazeAim);
   const qr = useStore((s) => s.server.qr);
-  const [team, setTeam] = useState(2);
+  // Chase targets come from the live server feed, not a typed number: bacok
+  // chases on the adversary's telemetry, so a team absent from this list cannot
+  // be chased at all. Empty list = nobody to chase, and both buttons say so.
+  const adversaries = useStore((s) => s.server.adversaries);
+  const [team, setTeam] = useState(0);
   const [navLat, setNavLat] = useState(0);
   const [navLon, setNavLon] = useState(0);
   const [navAlt, setNavAlt] = useState(50);
@@ -104,6 +108,17 @@ export default function BehaviorPanel({ compact = false }: { compact?: boolean }
     }
   };
 
+  // Keep the selection valid as teams come and go: adopt the only contact when
+  // there is exactly one, and drop a selection whose team has left the feed so
+  // the buttons disable instead of aiming at someone no longer transmitting.
+  const teamsKey = adversaries.map((a) => a.team).join(",");
+  useEffect(() => {
+    const live = adversaries.map((a) => a.team);
+    if (team !== 0 && !live.includes(team)) setTeam(live.length === 1 ? live[0] : 0);
+    else if (team === 0 && live.length === 1) setTeam(live[0]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [teamsKey]);
+
   const fillFromVehicle = () => {
     if (v?.position) {
       setNavLat(v.position.lat);
@@ -117,7 +132,14 @@ export default function BehaviorPanel({ compact = false }: { compact?: boolean }
       <ActionStatus />
       <KamikazeStatus />
       <div className="ctl-row">
-        <button className="mini" disabled={busy || blocked} onClick={() => run("Fighter", () => api.actions.behavior("fighter"))}>Fighter</button>
+        <button className="mini" disabled={busy || blocked || team === 0}
+          title={team === 0
+            ? (adversaries.length === 0
+                ? "No adversary telemetry from the server yet"
+                : "Pick the team to chase first")
+            : `Chase team ${team} (GUIDED, object detection, hold until locked)`}
+          onClick={() => run(`Fighter vs team ${team}`,
+            () => api.actions.behavior("fighter", undefined, team))}>Fighter</button>
         {/* Kamikaze arms a one-click aim on the map: the QR is static, so only
             the run-in direction is chosen. KamikazeAimLayer sends the goal. */}
         <button className={kamikazeAim.armed ? "mini toggle on" : "mini"}
@@ -130,9 +152,17 @@ export default function BehaviorPanel({ compact = false }: { compact?: boolean }
           {kamikazeAim.armed ? "Click side…" : "Kamikaze"}
         </button>
         <span className="ctl-div" />
-        <input className="team-in" type="number" title="Chase target team #"
-          value={team} onChange={(e) => setTeam(Number(e.target.value))} />
-        <button className="mini" disabled={busy || blocked} onClick={() => run(`Chase team ${team}`, () => api.actions.chase(team))}>Chase</button>
+        <select className="team-in" title="Chase target team"
+          value={team} onChange={(e) => setTeam(Number(e.target.value))}>
+          <option value={0}>
+            {adversaries.length === 0 ? "no contacts" : "select team…"}
+          </option>
+          {adversaries.map((a) => (
+            <option key={a.team} value={a.team}>team {a.team}</option>
+          ))}
+        </select>
+        <button className="mini" disabled={busy || blocked || team === 0}
+          onClick={() => run(`Chase team ${team}`, () => api.actions.chase(team))}>Chase</button>
         <span className="ctl-div" />
         <button className="mini danger" disabled={busy || blocked} onClick={() => run("Cancel", () => api.actions.cancel())}>Cancel</button>
       </div>
