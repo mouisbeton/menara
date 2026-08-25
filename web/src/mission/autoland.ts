@@ -1,27 +1,27 @@
 // Autoland approach generator.
 //
-// The profile is lifted from missions/autoland_example2.mission items 11-16,
-// the revised known-good straight-in approach for this airframe: a single
-// constant bearing onto the touchdown point, stepping down 45 -> 25 -> 10 -> 5
-// before NAV_LAND. Only the bearing is chosen at run time; the ladder itself is
-// fixed so every generated approach flies the profile already known to work.
+// The profile matches the hand-flown approach in the current plane1 mission —
+// the one already proven good on this airframe: a single constant bearing onto
+// the touchdown point, stepping down 30 -> 10 -> 2 before NAV_LAND. Only the
+// bearing is chosen at run time; the ladder itself is fixed so every generated
+// approach flies the profile already known to work.
 //
-// The revision lengthened the upper half against the first autoland_example
-// (45 m gate 352 -> 517 m, 25 m gate 263 -> 304 m) while leaving the 10 m and
-// 5 m gates exactly where they were. That trades the old ~12.5 deg height-bleed
-// for a much gentler 5.4 / 7.8 deg, keeping the 3.3 deg and 2.1 deg final legs.
+// Gate distances are the measured ones from that mission (313 / 189 / 100 m back
+// from NAV_LAND, all within 0.5 deg of one course). Its 60 m base leg is left out
+// deliberately: it sits 17 deg off the approach line, so it belongs to the mission
+// that precedes the approach, not to the straight-in this module generates. The
+// final gate is flown at 2 m rather than the mission's 5 m.
 import type { Waypoint } from "../api/types";
 import { bearingDeg, destination, type LatLon } from "./geo";
 
 // Descent gates, as (metres back from touchdown, relative altitude).
 const LADDER: ReadonlyArray<readonly [number, number]> = [
-  [517, 45],
-  [304, 25],
-  [194, 10],
-  [107, 5],
+  [313, 30],
+  [189, 10],
+  [100, 2],
 ];
 
-const LAND_ALT = 1; // matches the example file's NAV_LAND z
+const LAND_ALT = 1; // matches the mission's NAV_LAND z
 
 const FRAME_GLOBAL_REL_ALT = 3;
 const CMD_WAYPOINT = 16;

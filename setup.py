@@ -17,7 +17,10 @@ def data_files():
          glob('config/zenoh/*.json5')),
         (os.path.join('share', package_name, 'config', 'cyclonedds'),
          glob('config/cyclonedds/*.xml')),
-        (os.path.join('share', package_name, 'tools'), glob('tools/*.sh')),
+        (os.path.join('share', package_name, 'config', 'params'),
+         glob('config/params/*')),
+        (os.path.join('share', package_name, 'tools'),
+         glob('tools/*.sh') + glob('tools/*.py')),
     ]
     # Install the built frontend (web/dist) if it exists, preserving tree.
     dist_root = os.path.join('web', 'dist')

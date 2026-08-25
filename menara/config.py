@@ -36,6 +36,11 @@ DEFAULTS: dict[str, Any] = {
                "player": "webrtc"},
     "plane_host": "",
     "tiles": {"cache_dir": ""},
+    # Parameter-editor metadata. Empty paths fall back to the files installed
+    # with the package (config/params/); lua_dirs likewise falls back to the
+    # bacok package's scripts, which is where this airframe's script params are
+    # defined. Set them to point elsewhere when flying a different build.
+    "params": {"pdef_path": "", "defaults_path": "", "lua_dirs": []},
 }
 
 
@@ -47,6 +52,16 @@ def _deep_merge(base: dict, overlay: dict) -> dict:
         else:
             out[key] = val
     return out
+
+
+def _package_share(package: str) -> str | None:
+    """Installed share directory of a ROS package, or None when it isn't on the
+    ament path (e.g. running the backend straight from a source checkout)."""
+    try:
+        from ament_index_python.packages import get_package_share_directory
+        return get_package_share_directory(package)
+    except Exception:
+        return None
 
 
 def user_config_path() -> Path:
@@ -124,6 +139,23 @@ class Config:
         # services, and cmd/*, set_mode are under here. (/plane1/mavros/* is a
         # partial relay and lacks the command/mode services.)
         return f"/{self.prefix}"
+
+    def param_meta_paths(self) -> dict:
+        """Where the parameter editor's metadata comes from, with the packaged
+        files as the fallback for anything not configured."""
+        cfg = self.get("params", default={}) or {}
+        # src/menara/menara/config.py -> src/, the sibling of the source checkouts.
+        src_root = Path(__file__).resolve().parents[2]
+        packaged = _package_share("menara") or str(src_root / "menara")
+        lua_dirs = cfg.get("lua_dirs") or [
+            str(Path(_package_share("bacok") or str(src_root / "bacok")) / "lua")]
+        return {
+            "pdef_path": cfg.get("pdef_path")
+                or str(Path(packaged) / "config" / "params" / "apm.pdef.xml.gz"),
+            "defaults_path": cfg.get("defaults_path")
+                or str(Path(packaged) / "config" / "params" / "plane_defaults.parm"),
+            "lua_dirs": lua_dirs,
+        }
 
     def tiles_cache_dir(self) -> Path:
         configured = self.get("tiles", "cache_dir")

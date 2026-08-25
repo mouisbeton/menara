@@ -1,9 +1,10 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { CircleMarker, LayersControl, MapContainer, Marker, Polyline, TileLayer, Tooltip, useMapEvents } from "react-leaflet";
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
 import { useStore } from "../state/store";
 import MissionLayer from "./MissionLayer";
+import GeofenceLayer from "./GeofenceLayer";
 import ServerLayers from "./ServerLayers";
 import FlyHereLayer from "./FlyHereLayer";
 import AutolandLayer from "./AutolandLayer";
@@ -43,15 +44,68 @@ function CursorCoords() {
   );
 }
 
+// Keeps the map on the aircraft. Two separate behaviours on purpose:
+//
+//   * The FIRST fix always centres the map, whether or not follow is on. Until
+//     the GPS reports a position the map is sitting on a hardcoded default,
+//     which is almost never where the aircraft is; jumping there once as soon
+//     as it is known is what the operator wants every time. It re-arms if the
+//     position is lost entirely, so a fix regained after a dropout re-centres.
+//
+//   * Follow then keeps it centred on every telemetry tick, and is released
+//     the moment the operator drags the map — otherwise a 5 Hz re-centre
+//     fights the drag and the map cannot be moved at all while it is on.
+function PlaneFollower(
+  { lat, lon, follow, onRelease }:
+  { lat: number | null; lon: number | null; follow: boolean; onRelease: () => void },
+) {
+  const map = useMapEvents({ dragstart: onRelease });
+  const centred = useRef(false);
+
+  useEffect(() => {
+    if (lat == null || lon == null) {
+      centred.current = false;   // re-arm for the next fix
+      return;
+    }
+    if (!centred.current) {
+      centred.current = true;
+      map.setView([lat, lon], map.getZoom());
+      return;
+    }
+    // animate:false — at 5 Hz an animated pan never finishes before the next
+    // one starts, which reads as the map sliding around behind the aircraft.
+    if (follow) map.panTo([lat, lon], { animate: false });
+  }, [lat, lon, follow, map]);
+
+  return null;
+}
+
 export default function MapView() {
   const vehicle = useStore((s) => s.vehicle);
   const trail = useStore((s) => s.trail);
 
-  const pos = vehicle?.position ? ([vehicle.position.lat, vehicle.position.lon] as [number, number]) : null;
+  const [follow, setFollow] = useState(true);
+
+  // 0/0 is what a GPS reports before it locks, not a place the aircraft is.
+  // The backend already withholds a position without a fix; this guard means a
+  // frontend running against an older backend still refuses to fly the map to
+  // Null Island, where the satellite layer has no imagery.
+  const fix = vehicle?.position && !(vehicle.position.lat === 0 && vehicle.position.lon === 0)
+    ? vehicle.position : null;
+  const lat = fix?.lat ?? null;
+  const lon = fix?.lon ?? null;
+
+  const pos = fix ? ([fix.lat, fix.lon] as [number, number]) : null;
   const home = vehicle?.home ? ([vehicle.home.lat, vehicle.home.lon] as [number, number]) : null;
   const icon = useMemo(() => planeIcon(vehicle?.heading ?? 0), [vehicle?.heading]);
 
   return (
+    <>
+    <label className="map-follow" title="Keep the map centred on the aircraft. Dragging the map turns this off.">
+      <input type="checkbox" checked={follow} onChange={(e) => setFollow(e.target.checked)} />
+      Auto-pan
+      {follow && lat == null && <span className="mf-wait">waiting for GPS</span>}
+    </label>
     <MapContainer center={pos ?? DEFAULT_CENTER} zoom={16} className="map">
       <LayersControl position="topright">
         {/* Tiles go through the backend cache proxy so they work offline once
@@ -65,12 +119,14 @@ export default function MapView() {
       </LayersControl>
 
       <ServerLayers />
+      <GeofenceLayer />
       <MissionLayer />
       <PlannedPathLayer />
       <FlyHereLayer />
       <AutolandLayer />
       <KamikazeAimLayer />
       <CursorCoords />
+      <PlaneFollower lat={lat} lon={lon} follow={follow} onRelease={() => setFollow(false)} />
 
       {trail.length > 1 && <Polyline positions={trail} pathOptions={{ color: "#1e7bff", weight: 2, opacity: 0.75 }} />}
 
@@ -88,5 +144,6 @@ export default function MapView() {
         </Marker>
       )}
     </MapContainer>
+    </>
   );
 }

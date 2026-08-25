@@ -25,19 +25,21 @@ from rclpy.qos import qos_profile_sensor_data, QoSProfile, QoSDurabilityPolicy, 
 from std_msgs.msg import Float64
 from sensor_msgs.msg import NavSatFix, BatteryState
 from geographic_msgs.msg import GeoPoint, GeoPath
-from mavros_msgs.msg import State, VfrHud, StatusText, HomePosition, WaypointList, Waypoint
+from mavros_msgs.msg import (State, VfrHud, StatusText, HomePosition, WaypointList,
+                             Waypoint, RCOut)
 from mavros_msgs.srv import (WaypointPull, WaypointPush, WaypointClear, WaypointSetCurrent,
-                             CommandBool, SetMode, CommandTOL, CommandInt, CommandLong)
+                             CommandBool, SetMode, CommandTOL, CommandInt, CommandLong,
+                             ParamPull, ParamSetV2)
 
 from biti.action import Command
 from gece_es.action import StartChase, StartKamikaze
 from gece_es.msg import (KamikazeStatus, TelemetryList, WaypointArray,
                          Waypoint as GeceWaypoint)  # NOT mavros_msgs.Waypoint
 from action_msgs.srv import CancelGoal
-from rcl_interfaces.srv import SetParameters
+from rcl_interfaces.srv import SetParameters, ListParameters, GetParameters
 from rcl_interfaces.msg import Parameter as RclParameter, ParameterValue, ParameterType
 
-from menara import missions
+from menara import geofence, missions
 
 EventSink = Callable[[dict], None]
 
@@ -63,6 +65,36 @@ _LATCHED.reliability = QoSReliabilityPolicy.RELIABLE
 
 # action_msgs/GoalStatus terminal codes.
 _GOAL_STATUS = {2: "executing", 4: "succeeded", 5: "canceled", 6: "aborted"}
+
+
+def _has_fix(nav) -> bool:
+    """True when a NavSatFix carries a position worth believing.
+
+    Two ways it can fail: NaN (no message content), and the 0/0 a GPS reports
+    before it locks — sensor_msgs/NavSatStatus.STATUS_NO_FIX is -1, and even a
+    claimed fix at exactly 0/0 is the sentinel rather than a real place.
+    """
+    if math.isnan(nav.latitude) or math.isnan(nav.longitude):
+        return False
+    if int(nav.status.status) < 0:      # STATUS_NO_FIX
+        return False
+    return not (nav.latitude == 0.0 and nav.longitude == 0.0)
+
+
+def _param_value_json(value) -> dict:
+    """rcl_interfaces/ParameterValue -> {"value": <number>, "type": "int"|"float"}.
+
+    Only the types an FC parameter can hold are handled; anything else comes
+    back as a null value, which the editor renders read-only rather than
+    offering a field that cannot be written.
+    """
+    if value.type == ParameterType.PARAMETER_INTEGER:
+        return {"value": int(value.integer_value), "type": "int"}
+    if value.type == ParameterType.PARAMETER_DOUBLE:
+        return {"value": float(value.double_value), "type": "float"}
+    if value.type == ParameterType.PARAMETER_BOOL:
+        return {"value": int(value.bool_value), "type": "int"}
+    return {"value": None, "type": "unknown"}
 
 
 def _stamp_to_sec(stamp) -> Optional[float]:
@@ -95,6 +127,13 @@ class MenaraNode(Node):
         self._battery: Optional[BatteryState] = None
         self._home: Optional[HomePosition] = None
         self._waypoints: Optional[WaypointList] = None
+        # Fence items from the FC (MAV_MISSION_TYPE_FENCE), flat as mavros
+        # carries them; grouped into polygons/circles on the way to the GCS.
+        self._fences: Optional[WaypointList] = None
+        # Live servo outputs (SERVO_OUTPUT_RAW), for the parameter editor's
+        # Servo page. Rides the existing 5 Hz telemetry snapshot rather than a
+        # feed of its own — the bars do not need to be faster than the HUD.
+        self._rc_out: Optional[RCOut] = None
         self._last_telemetry_stamp: float = 0.0
         # Latest kamikaze QR-dive status (from mripat, via bacok's mission). Kept
         # for the snapshot; a rate-limited event stream carries live transitions.
@@ -117,8 +156,15 @@ class MenaraNode(Node):
                                  self._on_home, qos_profile_sensor_data)
         self.create_subscription(StatusText, f"{ns}/statustext/recv",
                                  self._on_statustext, qos_profile_sensor_data)
+        self.create_subscription(RCOut, f"{ns}/rc/out",
+                                 self._on_rc_out, qos_profile_sensor_data)
         self.create_subscription(WaypointList, f"{ns}/mission/waypoints",
                                  self._on_waypoints, _LATCHED)
+        # Geofence items, published by mavros' geofence plugin on the same
+        # latched QoS as the mission — the plugin pulls the fence from the FC on
+        # connect, so a late GCS gets the aircraft's fence without asking.
+        self.create_subscription(WaypointList, f"{ns}/geofence/fences",
+                                 self._on_fences, _LATCHED)
         # The chase node's Dubins jamming-avoidance path, in lat/lon, so the map
         # can draw where the plane is planning to fly around jamming zones. Topic
         # is global (no namespace), like the chase node's /chase/planned_path.
@@ -142,6 +188,15 @@ class MenaraNode(Node):
                                             callback_group=self._svc_group)
         self.cli_set_current = self.create_client(WaypointSetCurrent, f"{ns}/mission/set_current",
                                                   callback_group=self._svc_group)
+        # Geofence transfer. Same three services as the mission protocol, on the
+        # geofence plugin's sub-node; push is whole-list only (the plugin
+        # refuses a non-zero start_index for fences).
+        self.cli_fence_pull = self.create_client(WaypointPull, f"{ns}/geofence/pull",
+                                                 callback_group=self._svc_group)
+        self.cli_fence_push = self.create_client(WaypointPush, f"{ns}/geofence/push",
+                                                 callback_group=self._svc_group)
+        self.cli_fence_clear = self.create_client(WaypointClear, f"{ns}/geofence/clear",
+                                                  callback_group=self._svc_group)
         # Command / mode services live at the bare vehicle namespace.
         self.cli_arming = self.create_client(CommandBool, f"{ns}/cmd/arming",
                                              callback_group=self._svc_group)
@@ -157,6 +212,20 @@ class MenaraNode(Node):
         # COMMAND_LONG, used for MAV_CMD_DO_CHANGE_SPEED (throttle-% speed control).
         self.cli_command = self.create_client(CommandLong, f"{ns}/cmd/command",
                                               callback_group=self._svc_group)
+
+        # FC parameters. mavros' param plugin is a sub-node, so its services sit
+        # one level down from the vehicle namespace, alongside mission/ and cmd/.
+        # It keeps its own mirror of the FC's table (filled by a PARAM_REQUEST_LIST
+        # at connect), which is what list/get read; ~/pull re-fetches it from the
+        # aircraft and ~/set writes a single param back.
+        self.cli_param_pull = self.create_client(ParamPull, f"{ns}/param/pull",
+                                                 callback_group=self._svc_group)
+        self.cli_param_list = self.create_client(ListParameters, f"{ns}/param/list_parameters",
+                                                 callback_group=self._svc_group)
+        self.cli_param_get = self.create_client(GetParameters, f"{ns}/param/get_parameters",
+                                                callback_group=self._svc_group)
+        self.cli_param_set = self.create_client(ParamSetV2, f"{ns}/param/set",
+                                                callback_group=self._svc_group)
 
         # Action clients (behavior / chase / navigate / kamikaze).
         self._act_group = ReentrantCallbackGroup()
@@ -254,6 +323,93 @@ class MenaraNode(Node):
         req.wp_seq = int(seq)
         res = self._call(self.cli_set_current, req, timeout)
         return {"success": bool(res.success)}
+
+    # --- geofence service wrappers ---
+    # Reads come from the latched topic, not a service call: mavros keeps its
+    # mirror of the fence current, so only an explicit "Read" needs the pull.
+    def geofence_json(self) -> dict:
+        with self._lock:
+            fences = self._fences
+        items = list(fences.waypoints) if fences is not None else []
+        return {"shapes": geofence.items_to_shapes(items), "count": len(items)}
+
+    def geofence_pull(self, timeout: float = 30.0) -> dict:
+        # 30 s: the fence protocol shares the mission plugin's 25 s transfer
+        # timeout, so a shorter deadline here would report failure while mavros
+        # was still legitimately retrying.
+        res = self._call(self.cli_fence_pull, WaypointPull.Request(), timeout)
+        return {"success": bool(res.success), "wp_received": int(res.wp_received)}
+
+    def geofence_push(self, items: list, timeout: float = 30.0) -> dict:
+        req = WaypointPush.Request()
+        req.start_index = 0     # fences are whole-list only
+        req.waypoints = [missions.dict_to_wp(Waypoint, d) for d in items]
+        res = self._call(self.cli_fence_push, req, timeout)
+        return {"success": bool(res.success), "wp_transfered": int(res.wp_transfered)}
+
+    def geofence_clear(self, timeout: float = 10.0) -> dict:
+        res = self._call(self.cli_fence_clear, WaypointClear.Request(), timeout)
+        return {"success": bool(res.success)}
+
+    # --- FC parameter wrappers ---
+    # Reading is two calls: list_parameters for the names the plugin mirrors,
+    # then get_parameters for their values. Names are fetched in chunks so a
+    # ~1400-param aircraft doesn't ride in one oversized service request.
+    _PARAM_CHUNK = 400
+
+    def param_list(self, timeout: float = 15.0) -> list[dict]:
+        names_res = self._call(self.cli_param_list, ListParameters.Request(), timeout)
+        names = sorted(names_res.result.names)
+        out: list[dict] = []
+        for start in range(0, len(names), self._PARAM_CHUNK):
+            chunk = names[start:start + self._PARAM_CHUNK]
+            req = GetParameters.Request()
+            req.names = chunk
+            res = self._call(self.cli_param_get, req, timeout)
+            for name, value in zip(chunk, res.values):
+                out.append({"name": name, **_param_value_json(value)})
+        return out
+
+    def param_pull(self, force: bool = True, timeout: float = 100.0) -> dict:
+        """Re-fetch the whole table from the aircraft. Slow (a full
+        PARAM_REQUEST_LIST over the FC link), hence the long default timeout.
+
+        Kept just under the zenoh bridge's 120 s allowance for this service
+        (config/zenoh/*.json5), so a genuinely stuck pull surfaces here as a
+        readable timeout rather than as the bridge dropping the query."""
+        req = ParamPull.Request()
+        req.force_pull = bool(force)
+        res = self._call(self.cli_param_pull, req, timeout)
+        return {"success": bool(res.success), "param_received": int(res.param_received)}
+
+    def param_set(self, name: str, value: float, timeout: float = 5.0) -> dict:
+        """Write one parameter, sending it as the type the FC already holds it as.
+
+        The type is read back rather than inferred from the value: writing 1.0 to
+        an int param as a double, or 2.5 to a float param as an int, is how a
+        param write silently lands on the wrong number.
+        """
+        get_req = GetParameters.Request()
+        get_req.names = [name]
+        current = self._call(self.cli_param_get, get_req, timeout)
+        if not current.values or current.values[0].type == ParameterType.PARAMETER_NOT_SET:
+            raise ValueError(f"unknown parameter '{name}'")
+        ptype = current.values[0].type
+
+        req = ParamSetV2.Request()
+        req.force_set = False
+        req.param_id = str(name)
+        if ptype == ParameterType.PARAMETER_INTEGER:
+            req.value = ParameterValue(type=ParameterType.PARAMETER_INTEGER,
+                                       integer_value=int(round(float(value))))
+        elif ptype == ParameterType.PARAMETER_BOOL:
+            req.value = ParameterValue(type=ParameterType.PARAMETER_BOOL,
+                                       bool_value=bool(value))
+        else:
+            req.value = ParameterValue(type=ParameterType.PARAMETER_DOUBLE,
+                                       double_value=float(value))
+        res = self._call(self.cli_param_set, req, timeout)
+        return {"name": name, "success": bool(res.success), **_param_value_json(res.value)}
 
     # --- vehicle command / mode wrappers ---
     def set_arming(self, arm: bool, timeout: float = 5.0) -> dict:
@@ -642,6 +798,11 @@ class MenaraNode(Node):
     def _touch(self):
         self._last_telemetry_stamp = time.time()
 
+    def _on_rc_out(self, msg: RCOut):
+        with self._lock:
+            self._rc_out = msg
+            self._touch()
+
     def _on_state(self, msg: State):
         with self._lock:
             self._state = msg
@@ -676,6 +837,14 @@ class MenaraNode(Node):
         with self._lock:
             self._waypoints = msg
         self._emit({"type": "mission", "data": self._mission_dict(msg)})
+
+    def _on_fences(self, msg: WaypointList):
+        with self._lock:
+            self._fences = msg
+        # The whole fence rides the event, not just a count: it is small (a
+        # handful of shapes), it changes rarely, and the map needs the geometry
+        # to draw anything at all.
+        self._emit({"type": "geofence", "data": self.geofence_json()})
 
     # --- competition-server feeds (from server_comm, not HTTP) ---
 
@@ -851,18 +1020,26 @@ class MenaraNode(Node):
                 self._home, self._waypoints)
             rel_alt, heading, last = self._rel_alt, self._heading, self._last_telemetry_stamp
             kamikaze = self._kamikaze_status
+            rc_out = self._rc_out
 
         now = time.time()
         position = None
         gps = None
-        if nav is not None and not math.isnan(nav.latitude):
+        if nav is not None:
+            gps = {"fix_type": int(nav.status.status), "service": int(nav.status.service)}
+        # A GPS with no fix does not report "nothing" — mavros passes on lat/lon
+        # 0/0, a real coordinate in the Gulf of Guinea. Reported as a position it
+        # puts the aircraft marker, the trail and the map itself on Null Island,
+        # where the satellite layer has no imagery ("Map data not yet available").
+        # No fix means no position, so that is what the snapshot says; `gps`
+        # above still carries the fix state for the UI to show.
+        if nav is not None and _has_fix(nav):
             position = {
                 "lat": nav.latitude,
                 "lon": nav.longitude,
                 "alt_amsl": nav.altitude,
                 "rel_alt": rel_alt,
             }
-            gps = {"fix_type": int(nav.status.status), "service": int(nav.status.service)}
 
         battery = None
         if bat is not None:
@@ -894,6 +1071,10 @@ class MenaraNode(Node):
             "home": home_d,
             "mission": self._mission_dict(wps),
             "kamikaze": self._kamikaze_dict(kamikaze),
+            # Trailing zero channels are outputs the board does not drive; they
+            # are kept rather than trimmed so a channel's index still matches its
+            # SERVOn_ parameter number.
+            "servo_output": [int(c) for c in rc_out.channels] if rc_out else None,
             "telemetry_age": round(now - last, 2) if last else None,
             "stamp": now,
         }

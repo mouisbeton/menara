@@ -2,6 +2,8 @@ import { useEffect, useState } from "react";
 import HudBar from "./components/HudBar";
 import MapView from "./components/MapView";
 import MissionPanel from "./components/MissionPanel";
+import GeofencePanel from "./components/GeofencePanel";
+import ParamsPanel from "./components/ParamsPanel";
 import FlyPanel from "./components/FlyPanel";
 import ServerPanel from "./components/ServerPanel";
 import CameraSettings from "./components/CameraSettings";
@@ -10,9 +12,10 @@ import { api, WsClient } from "./api/client";
 import { useStore } from "./state/store";
 
 // Few tabs on purpose. "Fly" is the monitor-and-control view (camera + control
-// + behavior together); "Mission" is planning; "Setup" is config. The message
-// log is not a tab — it floats over the map so it is readable while flying.
-const TABS = ["Fly", "Mission", "Setup"] as const;
+// + behavior together); "Mission" is planning; "Fence" is the geofence editor;
+// "Params" is the FC parameter editor; "Setup" is config. The message log is
+// not a tab — it floats over the map so it is readable while flying.
+const TABS = ["Fly", "Mission", "Fence", "Params", "Setup"] as const;
 type Tab = (typeof TABS)[number];
 
 export default function App() {
@@ -55,6 +58,15 @@ export default function App() {
         </div>
       )}
       <div className="body">
+        {/* The parameter editor covers the whole body — table plus its detail
+            pane need the width, and the side column has nothing to say while
+            it is open. Everything underneath stays mounted: Leaflet re-measures
+            badly after an unmount, and returning to Fly should be instant. */}
+        {tab === "Params" && (
+          <div className="body-overlay">
+            <ParamsPanel />
+          </div>
+        )}
         <main className="map-pane">
           <MapView />
           <ConsoleWindow />
@@ -65,6 +77,8 @@ export default function App() {
               <FlyPanel />
             ) : tab === "Mission" ? (
               <MissionPanel />
+            ) : tab === "Fence" ? (
+              <GeofencePanel />
             ) : (
               <div className="setup">
                 <ServerPanel />

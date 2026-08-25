@@ -17,7 +17,8 @@ from fastapi import Body, FastAPI, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from menara import missions
+from menara import geofence, missions
+from menara.params_meta import MetaStore
 from menara.server_client import ServerClient
 from menara.camera import CameraManager
 from menara.tiles import TileCache
@@ -69,7 +70,7 @@ class Hub:
             kind = (event.get("data") or {}).get("kind")
             if kind:
                 self._retained[f"server:{kind}"] = event
-        elif etype in ("telemetry", "mission", "camera", "link", "action", "kamikaze"):
+        elif etype in ("telemetry", "mission", "geofence", "camera", "link", "action", "kamikaze"):
             self._retained[etype] = event
         loop = self.loop
         if loop is None:
@@ -110,10 +111,17 @@ def create_app(node, cfg, hub: Hub, web_dir: Optional[str] = None) -> FastAPI:
     camera = CameraManager(cfg, hub)
     tiles = TileCache(cfg.tiles_cache_dir())
     link = LinkMonitor(cfg, hub, node)
+    meta_paths = cfg.param_meta_paths()
+    param_meta = MetaStore(meta_paths["pdef_path"], meta_paths["defaults_path"],
+                           meta_paths["lua_dirs"])
 
     @app.on_event("startup")
     async def _startup():
         hub.bind_loop(asyncio.get_running_loop())
+        # Parse the 2.7 MB metadata XML now, off the loop. Left lazy it would
+        # land on whichever request opened the parameter tab and stall the
+        # event loop — including the telemetry websocket — for about a second.
+        await asyncio.to_thread(param_meta.load)
         await server.start()
         await camera.start()
         await link.start()
@@ -165,6 +173,91 @@ def create_app(node, cfg, hub: Hub, web_dir: Optional[str] = None) -> FastAPI:
     @app.post("/api/mission/pull")
     async def pull_mission():
         return await _svc(node.mission_pull)
+
+    # --- geofence ---
+    # Shapes, not raw fence items: the FC stores a polygon as N separate vertex
+    # items, and the map draws polygons. geofence.py owns that translation, and
+    # it runs here (not in a thread) so a fence the FC would reject fails with a
+    # 400 before any of it is uploaded.
+    @app.get("/api/geofence")
+    async def get_geofence(refresh: bool = False):
+        if refresh:
+            res = await _svc(node.geofence_pull)
+            if isinstance(res, JSONResponse):
+                return res
+        return node.geofence_json()
+
+    @app.post("/api/geofence")
+    async def push_geofence(payload: dict = Body(...)):
+        try:
+            items = geofence.shapes_to_items(payload.get("shapes") or [])
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        return await _svc(node.geofence_push, items)
+
+    @app.delete("/api/geofence")
+    async def clear_geofence():
+        return await _svc(node.geofence_clear)
+
+    @app.post("/api/geofence/pull")
+    async def pull_geofence():
+        return await _svc(node.geofence_pull)
+
+    # --- FC parameters ---
+    # The list is whatever the aircraft reports, never a hardcoded table: script
+    # params (KAM_*, KBN_*) arrive the same way any firmware param does. The
+    # metadata (description / default / units / options) is merged in here so
+    # the frontend gets one row per param with everything it needs to render it.
+    @app.get("/api/params")
+    async def get_params(refresh: bool = False):
+        # refresh=false reads mavros' mirror of the table, which the FC keeps
+        # current by broadcasting PARAM_VALUE on every change — fast, and right
+        # in the normal case. refresh=true re-requests the whole table from the
+        # aircraft (~30 s on a good link) for when mavros missed changes, e.g.
+        # it connected before a Lua script registered its params.
+        pull = None
+        if refresh:
+            pull = await _svc(node.param_pull, True)
+            if isinstance(pull, JSONResponse):
+                return pull
+        params = await _svc(node.param_list)
+        if isinstance(params, JSONResponse):
+            return params
+        return {
+            # Live reading last: metadata must never shadow name/value/type.
+            "params": [{**param_meta.get(p["name"]), **p} for p in params],
+            "meta": param_meta.stats(),
+            # A re-pull that drops packets leaves mavros' mirror short, so the
+            # count it received is reported rather than the shortfall passing
+            # for "the aircraft no longer has those params".
+            "pull": pull,
+        }
+
+    @app.post("/api/params/refresh")
+    async def refresh_params():
+        """Re-read the table from the aircraft (PARAM_REQUEST_LIST), not just
+        mavros' mirror of it."""
+        return await _svc(node.param_pull, True)
+
+    @app.post("/api/params/write")
+    async def write_params(payload: dict = Body(...)):
+        """Write the edited params, one at a time, reporting each result.
+
+        One failure does not abort the rest: a param the FC refuses (out of
+        range, or read-only while armed) should not silently drop the writes
+        queued behind it.
+        """
+        values = payload.get("values") or {}
+        if not isinstance(values, dict) or not values:
+            return JSONResponse({"error": "no values to write"}, status_code=400)
+        results = []
+        for name, value in values.items():
+            try:
+                results.append(await asyncio.to_thread(node.param_set, str(name), float(value)))
+            except Exception as exc:
+                results.append({"name": str(name), "success": False, "error": str(exc)})
+        return {"results": results,
+                "written": sum(1 for r in results if r.get("success"))}
 
     # --- vehicle control ---
     @app.post("/api/vehicle/arm")

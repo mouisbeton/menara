@@ -41,7 +41,7 @@ FRAMES = {
 #
 # Only the altitudes and command ids identify the block — the coordinates depend
 # on where the operator placed it. Keep in step with LADDER in autoland.ts.
-AUTOLAND_LADDER_ALTS = (45.0, 25.0, 10.0, 5.0)
+AUTOLAND_LADDER_ALTS = (30.0, 10.0, 2.0)
 AUTOLAND_LAND_ALT = 1.0
 AUTOLAND_LENGTH = len(AUTOLAND_LADDER_ALTS) + 2   # ladder + DO_CHANGE_SPEED + LAND
 

@@ -5,6 +5,8 @@ import type {
   Adversary,
   AppConfig,
   CameraHealth,
+  FenceShape,
+  GeofenceData,
   JammingArea,
   KamikazeStatus,
   LinkState,
@@ -108,6 +110,20 @@ export interface KamikazeAim {
 
 const KAMIKAZE_AIM_IDLE: KamikazeAim = { armed: false, cursor: null, busy: false, status: null };
 
+// Drawing a fence polygon: armed by the Fence panel, then fed by map taps or by
+// typed lat/lon — both land in the same `points` buffer, so a polygon can mix
+// tapped and typed vertices. Committing moves it into the draft as one shape.
+export interface FenceDraw {
+  active: boolean;
+  inclusion: boolean;
+  points: [number, number][];
+}
+
+const FENCE_DRAW_IDLE: FenceDraw = { active: false, inclusion: true, points: [] };
+
+// A fence polygon needs an interior; the FC rejects fewer than three vertices.
+export const MIN_FENCE_POINTS = 3;
+
 interface AppState {
   wsConnected: boolean;
   vehicle: VehicleStatus | null;
@@ -135,6 +151,17 @@ interface AppState {
   // Mission editor (draft is separate from the vehicle's live mission).
   missionDraft: Waypoint[];
   missionEdit: boolean;
+
+  // Geofence as the aircraft currently holds it (latched by mavros, pushed on
+  // the "geofence" event). Read-only — the editable copy is fenceDraft.
+  geofence: GeofenceData;
+
+  // Fence editor: the draft the panel edits and Write uploads, plus the
+  // in-progress polygon being tapped/typed. Separate from `geofence` for the
+  // same reason missionDraft is separate from the live mission — editing must
+  // not be clobbered by the next push from the FC.
+  fenceDraft: FenceShape[];
+  fenceDraw: FenceDraw;
 
   // "Fly here": when armed, the next map click sends a GUIDED navigate goal.
   // throttle: cruise throttle % for the GUIDED goto; <= 0 = keep current.
@@ -183,6 +210,18 @@ interface AppState {
   cancelLandPlan: () => void;
   setKamikazeAim: (patch: Partial<KamikazeAim>) => void;
   cancelKamikazeAim: () => void;
+
+  setFenceDraft: (shapes: FenceShape[]) => void;
+  removeFenceShape: (index: number) => void;
+  // The inclusion <-> exclusion conversion. Only polygons and circles carry the
+  // distinction; anything else is left alone.
+  setFenceInclusion: (index: number, inclusion: boolean) => void;
+  moveFenceVertex: (shape: number, vertex: number, lat: number, lon: number) => void;
+  startFenceDraw: (inclusion: boolean) => void;
+  addFenceDrawPoint: (lat: number, lon: number) => void;
+  undoFenceDrawPoint: () => void;
+  commitFenceDraw: () => void;
+  cancelFenceDraw: () => void;
 }
 
 export const useStore = create<AppState>((set) => ({
@@ -199,6 +238,9 @@ export const useStore = create<AppState>((set) => ({
   link: null,
   missionDraft: [],
   missionEdit: false,
+  geofence: { shapes: [], count: 0 },
+  fenceDraft: [],
+  fenceDraw: FENCE_DRAW_IDLE,
   flyHere: { armed: false, alt: 50, throttle: 0 },
   navTarget: null,
   flyHereStatus: null,
@@ -234,6 +276,52 @@ export const useStore = create<AppState>((set) => ({
   cancelKamikazeAim: () =>
     set((s) => ({ kamikazeAim: { ...KAMIKAZE_AIM_IDLE, status: s.kamikazeAim.status } })),
 
+  setFenceDraft: (shapes) => set({ fenceDraft: shapes }),
+  removeFenceShape: (index) =>
+    set((s) => ({ fenceDraft: s.fenceDraft.filter((_, i) => i !== index) })),
+  setFenceInclusion: (index, inclusion) =>
+    set((s) => ({
+      fenceDraft: s.fenceDraft.map((sh, i) =>
+        i === index && (sh.kind === "polygon" || sh.kind === "circle")
+          ? { ...sh, inclusion }
+          : sh,
+      ),
+    })),
+  moveFenceVertex: (shape, vertex, lat, lon) =>
+    set((s) => ({
+      fenceDraft: s.fenceDraft.map((sh, i) =>
+        i === shape && sh.kind === "polygon"
+          ? { ...sh, points: sh.points.map((p, j) => (j === vertex ? [lat, lon] : p)) }
+          : sh,
+      ),
+    })),
+  // Switching type mid-draw is a conversion, not a restart: the vertices placed
+  // so far are kept, so an exclusion polygon can become an inclusion one (and
+  // back) without re-tapping it.
+  startFenceDraw: (inclusion) =>
+    set((s) => ({
+      fenceDraw: {
+        active: true,
+        inclusion,
+        points: s.fenceDraw.active ? s.fenceDraw.points : [],
+      },
+    })),
+  addFenceDrawPoint: (lat, lon) =>
+    set((s) => ({ fenceDraw: { ...s.fenceDraw, points: [...s.fenceDraw.points, [lat, lon]] } })),
+  undoFenceDrawPoint: () =>
+    set((s) => ({ fenceDraw: { ...s.fenceDraw, points: s.fenceDraw.points.slice(0, -1) } })),
+  commitFenceDraw: () =>
+    set((s) => {
+      if (s.fenceDraw.points.length < MIN_FENCE_POINTS) return {};
+      const shape: FenceShape = {
+        kind: "polygon",
+        inclusion: s.fenceDraw.inclusion,
+        points: s.fenceDraw.points,
+      };
+      return { fenceDraft: [...s.fenceDraft, shape], fenceDraw: FENCE_DRAW_IDLE };
+    }),
+  cancelFenceDraw: () => set({ fenceDraw: FENCE_DRAW_IDLE }),
+
   ingest: (event) =>
     set((s) => {
       switch (event.type) {
@@ -260,6 +348,8 @@ export const useStore = create<AppState>((set) => ({
         }
         case "mission":
           return { mission: event.data };
+        case "geofence":
+          return { geofence: event.data };
         case "kamikaze":
           return { kamikaze: event.data };
         case "action": {

@@ -38,3 +38,12 @@ plane_host: ""
 # Map tile cache.
 tiles:
   cache_dir: ""   # empty => ~/.cache/menara/tiles
+
+# Parameter-editor metadata. The live parameter list always comes from the
+# aircraft; these files only supply what a value MEANS. Empty => the copies
+# installed with the package (share/menara/config/params/), and the Lua scripts
+# shipped by bacok.
+params:
+  pdef_path: ""        # ArduPilot apm.pdef.xml(.gz) — descriptions, units, ranges
+  defaults_path: ""    # factory defaults, .parm; regenerate with tools/gen_param_defaults.py
+  lua_dirs: []         # scripts whose param tables are documented in-source

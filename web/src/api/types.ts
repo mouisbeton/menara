@@ -23,6 +23,9 @@ export interface VehicleStatus {
   home: { lat: number; lon: number; alt: number } | null;
   mission: { current_seq: number; count: number };
   kamikaze: KamikazeStatus | null;
+  // Live SERVO_OUTPUT_RAW, index 0 = SERVO1. Trailing zeros are outputs the
+  // board does not drive, kept so an index still matches its SERVOn_ param.
+  servo_output: number[] | null;
   telemetry_age: number | null;
   stamp: number;
 }
@@ -75,6 +78,27 @@ export interface Waypoint {
 export interface MissionData {
   current_seq: number;
   waypoints: Waypoint[];
+}
+
+// --- geofence ---------------------------------------------------------------
+// A shape, not a raw fence item: the FC stores a polygon as N consecutive
+// vertex items, and menara's backend groups/ungroups them (menara/geofence.py).
+// `inclusion` is the whole inclusion-vs-exclusion distinction — true means the
+// aircraft must stay INSIDE the shape, false means it must stay OUT of it.
+export type FenceShape =
+  | { kind: "polygon"; inclusion: boolean; points: [number, number][] }
+  | { kind: "circle"; inclusion: boolean; lat: number; lon: number; radius: number }
+  // alt always reads back 0 from ArduPilot: it keeps only the return point's
+  // lat/lon, and the return altitude in the FENCE_RET_ALT parameter.
+  | { kind: "return_point"; lat: number; lon: number; alt: number }
+  // Something on the aircraft that this GCS does not know how to draw. Shown so
+  // the operator can see the fence is not empty before a write replaces it, but
+  // it cannot be written back.
+  | { kind: "unknown"; command: number; lat: number; lon: number; param1: number };
+
+export interface GeofenceData {
+  shapes: FenceShape[];
+  count: number;   // flat fence items on the aircraft, not shapes
 }
 
 export interface MissionMeta {
@@ -172,6 +196,7 @@ export interface ActionEventData {
 export type WsEvent =
   | { type: "telemetry"; data: VehicleStatus }
   | { type: "mission"; data: { current_seq: number; count: number } }
+  | { type: "geofence"; data: GeofenceData }
   | { type: "statustext"; severity: number; level: string; text: string; stamp: number }
   | { type: "server"; data: ServerEvent }
   | { type: "camera"; data: CameraHealth }
@@ -179,3 +204,42 @@ export type WsEvent =
   | { type: "action"; data: ActionEventData }
   | { type: "path"; data: { points: [number, number][] } }
   | { type: "kamikaze"; data: KamikazeStatus };
+
+// --- FC parameters ---------------------------------------------------------
+// One row of the parameter editor: the live reading from the flight controller
+// (name/value/type, always present) merged with whatever metadata menara could
+// find for it. Everything optional is genuinely absent for some params — a Lua
+// script param nobody has documented yet has only name, value, type and default.
+export interface ParamInfo {
+  name: string;
+  value: number | null;
+  type: "int" | "float" | "unknown";
+  default?: number;
+  description?: string;
+  display_name?: string;
+  units?: string;
+  unit_text?: string;
+  range?: [number, number];
+  increment?: number;
+  values?: Record<string, string>;   // enum: code -> label
+  bitmask?: Record<string, string>;  // bit index -> label
+  read_only?: boolean;
+  reboot_required?: boolean;
+  user?: string;                     // Standard | Advanced
+  source?: "ardupilot" | "lua";
+  script?: string;                   // lua source file, when source === "lua"
+}
+
+export interface ParamsData {
+  params: ParamInfo[];
+  meta: { ardupilot?: number; defaults?: number; lua?: number };
+  pull?: { success: boolean; param_received: number } | null;
+}
+
+export interface ParamWriteResult {
+  name: string;
+  success: boolean;
+  value?: number;
+  type?: string;
+  error?: string;
+}

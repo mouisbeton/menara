@@ -1,4 +1,15 @@
-import type { AppConfig, MissionData, MissionMeta, ServerHealth, Waypoint, WsEvent } from "./types";
+import type {
+  AppConfig,
+  FenceShape,
+  GeofenceData,
+  MissionData,
+  MissionMeta,
+  ParamsData,
+  ParamWriteResult,
+  ServerHealth,
+  Waypoint,
+  WsEvent,
+} from "./types";
 
 export interface ServerConfig {
   server_url: string;
@@ -39,6 +50,30 @@ export const api = {
         body: JSON.stringify({ seq }),
       }),
     pull: () => jsonFetch<{ success: boolean; wp_received: number }>("/api/mission/pull", { method: "POST" }),
+  },
+  geofence: {
+    // refresh=true pulls the fence from the aircraft first; the default reads
+    // mavros' latched mirror of it, which the plugin fills on connect.
+    get: (refresh = false) => jsonFetch<GeofenceData>(`/api/geofence?refresh=${refresh}`),
+    // Whole-list write: the fence protocol has no partial update, so this
+    // replaces everything on the aircraft.
+    push: (shapes: FenceShape[]) =>
+      jsonFetch<{ success: boolean; wp_transfered: number }>("/api/geofence", {
+        method: "POST",
+        body: JSON.stringify({ shapes }),
+      }),
+    clear: () => jsonFetch<{ success: boolean }>("/api/geofence", { method: "DELETE" }),
+    pull: () => jsonFetch<{ success: boolean; wp_received: number }>("/api/geofence/pull", { method: "POST" }),
+  },
+  params: {
+    // refresh=true forces a full re-read from the aircraft and takes ~30 s;
+    // the default reads mavros' live mirror of the table instead.
+    list: (refresh = false) => jsonFetch<ParamsData>(`/api/params?refresh=${refresh}`),
+    write: (values: Record<string, number>) =>
+      jsonFetch<{ results: ParamWriteResult[]; written: number }>("/api/params/write", {
+        method: "POST",
+        body: JSON.stringify({ values }),
+      }),
   },
   vehicle: {
     arm: (arm: boolean) =>
