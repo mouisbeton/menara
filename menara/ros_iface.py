@@ -11,6 +11,7 @@ steps; the node is structured so they slot in here.
 """
 from __future__ import annotations
 
+import json
 import math
 import threading
 import time
@@ -22,7 +23,7 @@ from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data, QoSProfile, QoSDurabilityPolicy, QoSReliabilityPolicy
 
-from std_msgs.msg import Float64
+from std_msgs.msg import Float64, String
 from sensor_msgs.msg import NavSatFix, BatteryState
 from geographic_msgs.msg import GeoPoint, GeoPath
 from mavros_msgs.msg import (State, VfrHud, StatusText, HomePosition, WaypointList,
@@ -36,6 +37,7 @@ from gece_es.action import StartChase, StartKamikaze
 from gece_es.msg import (KamikazeStatus, TelemetryList, WaypointArray,
                          Waypoint as GeceWaypoint)  # NOT mavros_msgs.Waypoint
 from action_msgs.srv import CancelGoal
+from std_srvs.srv import Trigger
 from rcl_interfaces.srv import SetParameters, ListParameters, GetParameters
 from rcl_interfaces.msg import Parameter as RclParameter, ParameterValue, ParameterType
 
@@ -55,6 +57,12 @@ ACTION_KAMIKAZE = "start_kamikaze"
 # on the Kamikaze-behaviour path it is biti's behaviour tree — not this backend —
 # that builds the goal.
 KAMIKAZE_NODE = "kamikaze_node"
+# Lock-timer reset (std_srvs/Trigger). NOT called on mripat directly: mripat
+# owns the 4 s timer but runs on FastDDS, and services do not cross DDS vendors
+# (see RUN_GCS.md — topics cross, services don't). bacok's chase_node is on
+# CycloneDDS like the zenoh bridge, so the reset is called there and relayed to
+# mripat as a topic publish. Must be in the bridge's service_servers allowlist.
+LOCK_RESET_SERVICE = "/chase/reset_lock"
 KAMIKAZE_HEADING_PARAM = "kamikaze.approach_heading_deg"
 
 # Latched (transient-local) QoS: mavros publishes the mission list this way so a
@@ -70,13 +78,27 @@ _GOAL_STATUS = {2: "executing", 4: "succeeded", 5: "canceled", 6: "aborted"}
 def _has_fix(nav) -> bool:
     """True when a NavSatFix carries a position worth believing.
 
-    Two ways it can fail: NaN (no message content), and the 0/0 a GPS reports
-    before it locks — sensor_msgs/NavSatStatus.STATUS_NO_FIX is -1, and even a
-    claimed fix at exactly 0/0 is the sentinel rather than a real place.
+    Deliberately judged on the COORDINATE, not on status.status. In
+    mavros' global_position plugin the two halves of this message come from
+    different MAVLink messages: the latitude/longitude are the EKF's fused
+    solution from GLOBAL_POSITION_INT, while status is copied from the last
+    GPS_RAW_INT (global_position.cpp: `fix.status.status = raw_fix.status.status`).
+
+    Those describe different things, and on a real aircraft they disagree: seen
+    on the Pixhawk 6C with GPS_RAW_INT reporting instance 0 as absent
+    (fix_type<=2, 0 satellites, lat/lon 0) while GLOBAL_POSITION_INT carried a
+    good position and Mission Planner showed a 3D fix. Gating the EKF position
+    on a raw-GPS status field withheld a perfectly good position from the map.
+
+    What is still rejected is a coordinate that cannot be real: NaN (no message
+    content) and exactly 0/0, the sentinel a GPS reports before it locks — a
+    real place in the Gulf of Guinea that would fly the map to Null Island.
+
+    The raw fix state is not discarded, only demoted: status() still reports it
+    under `gps`, and the HUD shows it, so a degraded GPS stays visible instead of
+    silently blanking the aircraft.
     """
     if math.isnan(nav.latitude) or math.isnan(nav.longitude):
-        return False
-    if int(nav.status.status) < 0:      # STATUS_NO_FIX
         return False
     return not (nav.latitude == 0.0 and nav.longitude == 0.0)
 
@@ -245,6 +267,11 @@ class MenaraNode(Node):
         self.cli_kamikaze_params = self.create_client(
             SetParameters, f"/{KAMIKAZE_NODE}/set_parameters",
             callback_group=self._svc_group)
+        # Zeroes mripat's accumulated 4 s lock progress so a streak started on the
+        # wrong target does not ripen into a false lock. Relayed via chase_node —
+        # see LOCK_RESET_SERVICE for why it is not called on mripat directly.
+        self.cli_lock_reset = self.create_client(
+            Trigger, LOCK_RESET_SERVICE, callback_group=self._svc_group)
 
         # Actions tracked per name so independent servers (a running behavior +
         # a chase goal) coexist instead of blocking each other.
@@ -274,6 +301,9 @@ class MenaraNode(Node):
         # Latched by server_comm, so a late-starting GCS gets the QR immediately.
         self.create_subscription(GeceWaypoint, f"{gece_ns}/kamikaze_coordinate",
                                  self._on_qr, _LATCHED)
+        # server_comm's own round trip to the referee server. Also latched.
+        self.create_subscription(String, f"{gece_ns}/server_link",
+                                 self._on_server_link, _LATCHED)
 
         # ~5 Hz telemetry push to the web layer.
         self.create_timer(0.2, self._push_telemetry)
@@ -666,6 +696,17 @@ class MenaraNode(Node):
         return {"success": ok, "heading_deg": float(heading_deg),
                 "reason": (res.results[0].reason if res.results else "no result")}
 
+    def reset_lock(self, timeout: float = 5.0) -> dict:
+        """Zero mripat's 4 s lock timer. The accumulated streak is discarded and
+        the next valid frame starts a fresh one — used when the timer is ripening
+        on the wrong target, or after a lock the operator wants to re-run.
+
+        Success here means chase_node relayed the reset, not that mripat applied
+        it: the relay is one-way (see LOCK_RESET_SERVICE). The operator confirms
+        on the video HUD, where the lock timer visibly drops to zero."""
+        res = self._call(self.cli_lock_reset, Trigger.Request(), timeout)
+        return {"success": bool(res.success), "message": res.message}
+
     def start_behavior(self, command: str, approach_heading_deg: Optional[float] = None,
                        target_team_number: int = 0) -> dict:
         if command not in ("fighter", "kamikaze"):
@@ -717,7 +758,7 @@ class MenaraNode(Node):
 
     def goto_reposition(self, lat: float, lon: float, alt: float,
                         throttle: float = -1.0, groundspeed: float = -1.0,
-                        timeout: float = 5.0) -> dict:
+                        timeout: float = 5.0, override: bool = False) -> dict:
         """"Fly here": send the plane to (lat, lon, alt) in GUIDED via
         MAV_CMD_DO_REPOSITION (COMMAND_INT). This is ArduPilot's "fly to here" —
         it commands the FCU directly (unlike the demo NavigateToCoordinate action,
@@ -725,15 +766,25 @@ class MenaraNode(Node):
 
         If `throttle` is > 0, a follow-up MAV_CMD_DO_CHANGE_SPEED sets the cruise
         throttle to that percentage so the plane's speed is driven by throttle
-        rather than the default airspeed target (see set_throttle_pct)."""
+        rather than the default airspeed target (see set_throttle_pct).
+
+        `override` is the map-click path: the operator is steering the plane off a
+        border or out of a jamming zone, so a running chase/behavior is stopped
+        first instead of the goto being refused. Cancel-all is used rather than
+        the tracked handles because the Fighter tree issues start_chase itself,
+        so `self._actions` can be empty while a chase is very much running."""
         # bacok streams DO_REPOSITION at ~3.6 Hz while a behavior is active; a
-        # one-shot goto is overwritten within ~0.3 s. Refuse rather than lie.
-        with self._action_lock:
-            running = list(self._actions.keys())
-        if running:
-            raise RuntimeError(
-                f"a behavior is running ({', '.join(running)}); cancel it before "
-                "using Fly here, or it will be overwritten in ~0.3 s")
+        # one-shot goto is overwritten within ~0.3 s. Refuse rather than lie —
+        # unless the caller asked to override, in which case stop it first.
+        if override:
+            self.cancel_action()
+        else:
+            with self._action_lock:
+                running = list(self._actions.keys())
+            if running:
+                raise RuntimeError(
+                    f"a behavior is running ({', '.join(running)}); cancel it before "
+                    "using Fly here, or it will be overwritten in ~0.3 s")
         req = CommandInt.Request()
         req.broadcast = False
         req.frame = self._FRAME_GLOBAL_REL_ALT_INT
@@ -860,6 +911,23 @@ class MenaraNode(Node):
         if msg.latitude or msg.longitude:
             qr = {"lat": float(msg.latitude), "lon": float(msg.longitude)}
         self._emit({"type": "server", "data": {"kind": "qr", "qr": qr}})
+
+    def _on_server_link(self, msg: String):
+        # server_comm times a GET to the referee server from the plane. That is
+        # the hop the judged packets take; this backend's own ping to the server
+        # only measures the ground network, so the dashboard prefers this one.
+        try:
+            d = json.loads(msg.data)
+        except ValueError:
+            self.get_logger().warn(f"unparseable server_link: {msg.data[:80]}")
+            return
+        self._emit({"type": "server", "data": {
+            "kind": "plane_link",
+            "ok": bool(d.get("ok")),
+            "latency_ms": d.get("latency_ms"),
+            "url": d.get("url"),
+            "error": d.get("error"),
+        }})
 
     def _on_adversaries(self, msg: TelemetryList):
         # EVERY contact is forwarded, including stale ones, with its age. The

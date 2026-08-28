@@ -5,6 +5,7 @@ import "leaflet/dist/leaflet.css";
 import { useStore } from "../state/store";
 import MissionLayer from "./MissionLayer";
 import GeofenceLayer from "./GeofenceLayer";
+import MeasureLayer, { formatDistance, pathLength } from "./MeasureLayer";
 import ServerLayers from "./ServerLayers";
 import FlyHereLayer from "./FlyHereLayer";
 import AutolandLayer from "./AutolandLayer";
@@ -83,6 +84,10 @@ function PlaneFollower(
 export default function MapView() {
   const vehicle = useStore((s) => s.vehicle);
   const trail = useStore((s) => s.trail);
+  const measure = useStore((s) => s.measure);
+  const toggleMeasure = useStore((s) => s.toggleMeasure);
+  const undoMeasurePoint = useStore((s) => s.undoMeasurePoint);
+  const clearMeasure = useStore((s) => s.clearMeasure);
 
   const [follow, setFollow] = useState(true);
 
@@ -106,6 +111,36 @@ export default function MapView() {
       Auto-pan
       {follow && lat == null && <span className="mf-wait">waiting for GPS</span>}
     </label>
+    <div className="map-tools">
+      <button
+        className={measure.active ? "map-tool on" : "map-tool"}
+        onClick={toggleMeasure}
+        title="Measure distance: click points on the map to lay out a path"
+      >
+        Measure
+      </button>
+      {measure.active && (
+        <div className="measure-box">
+          <div className="measure-total">
+            {measure.points.length < 2
+              ? "click two or more points"
+              : formatDistance(pathLength(measure.points))}
+          </div>
+          {measure.points.length > 1 && (
+            <div className="measure-sub">
+              {measure.points.length} points · direct{" "}
+              {formatDistance(
+                pathLength([measure.points[0], measure.points[measure.points.length - 1]]),
+              )}
+            </div>
+          )}
+          <div className="measure-actions">
+            <button disabled={measure.points.length === 0} onClick={undoMeasurePoint}>Undo</button>
+            <button disabled={measure.points.length === 0} onClick={clearMeasure}>Clear</button>
+          </div>
+        </div>
+      )}
+    </div>
     <MapContainer center={pos ?? DEFAULT_CENTER} zoom={16} className="map">
       <LayersControl position="topright">
         {/* Tiles go through the backend cache proxy so they work offline once
@@ -120,6 +155,7 @@ export default function MapView() {
 
       <ServerLayers />
       <GeofenceLayer />
+      <MeasureLayer />
       <MissionLayer />
       <PlannedPathLayer />
       <FlyHereLayer />

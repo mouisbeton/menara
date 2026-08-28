@@ -143,11 +143,22 @@ export interface ServerHealth {
   error: string | null;
 }
 
+// Measured by server_comm on the plane, not by the GCS: the round trip the
+// judged packets actually take.
+export interface PlaneServerLink {
+  ok: boolean;
+  latency_ms: number | null;
+  url: string | null;
+  error: string | null;
+  at: number;                     // Date.now() when the GCS received it
+}
+
 export type ServerEvent =
   | { kind: "jamming"; areas: JammingArea[] }
   | { kind: "qr"; qr: QrCoord | null }
   | { kind: "adversaries"; list: Adversary[] }
-  | ({ kind: "health" } & ServerHealth);
+  | ({ kind: "health" } & ServerHealth)
+  | { kind: "plane_link"; ok: boolean; latency_ms: number | null; url: string | null; error: string | null };
 
 export interface CameraHealth {
   ok: boolean;
@@ -193,6 +204,31 @@ export interface ActionEventData {
 }
 
 // Discriminated union of everything the backend pushes over /ws.
+// --- session recording (see menara/recorder.py) ----------------------------
+export interface RecordingStatus {
+  recording: boolean;
+  file: string | null;
+  dir: string;
+  started: number | null;
+  seconds: number | null;
+  events: number;
+  dropped: number;
+  bytes: number | null;
+  error: string | null;
+}
+
+export interface RecordingFile {
+  name: string;
+  bytes: number;
+  modified: number;
+}
+
+export interface RecordingsList {
+  dir: string;
+  recordings: RecordingFile[];
+  current: RecordingStatus;
+}
+
 export type WsEvent =
   | { type: "telemetry"; data: VehicleStatus }
   | { type: "mission"; data: { current_seq: number; count: number } }

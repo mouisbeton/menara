@@ -9,11 +9,10 @@ const QUICK = ["GUIDED", "AUTO", "LOITER", "RTL"];
 export default function ControlPanel({ compact = false }: { compact?: boolean }) {
   const v = useStore((s) => s.vehicle);
   const wsConnected = useStore((s) => s.wsConnected);
-  const linkLost = useStore((s) => s.link?.lost ?? false);
   const landPlan = useStore((s) => s.landPlan);
   const setLandPlan = useStore((s) => s.setLandPlan);
   const cancelLandPlan = useStore((s) => s.cancelLandPlan);
-  const blocked = !wsConnected || linkLost;
+  const blocked = !wsConnected;
   const [mode, setMode] = useState("GUIDED");
   const [alt, setAlt] = useState(50);
   const [busy, setBusy] = useState(false);

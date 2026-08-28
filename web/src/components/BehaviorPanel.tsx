@@ -75,8 +75,7 @@ function KamikazeStatus() {
 export default function BehaviorPanel({ compact = false }: { compact?: boolean }) {
   const v = useStore((s) => s.vehicle);
   const wsConnected = useStore((s) => s.wsConnected);
-  const linkLost = useStore((s) => s.link?.lost ?? false);
-  const blocked = !wsConnected || linkLost;
+  const blocked = !wsConnected;
   const flyHere = useStore((s) => s.flyHere);
   const setFlyHere = useStore((s) => s.setFlyHere);
   const flyHereStatus = useStore((s) => s.flyHereStatus);
@@ -165,13 +164,24 @@ export default function BehaviorPanel({ compact = false }: { compact?: boolean }
           onClick={() => run(`Chase team ${team}`, () => api.actions.chase(team))}>Chase</button>
         <span className="ctl-div" />
         <button className="mini danger" disabled={busy || blocked} onClick={() => run("Cancel", () => api.actions.cancel())}>Cancel</button>
+        {/* mripat owns the 4 s lock timer and shows its progress on the video
+            HUD. This throws the accumulated streak away, so one ripening on the
+            wrong target cannot turn into a lock; counting restarts from zero on
+            the next valid frame. */}
+        <button className="mini" disabled={busy || blocked}
+          title="Zero the 4 s lock timer; the next valid frame starts a fresh streak"
+          onClick={() => run("Reset lock", () => api.lock.reset())}>Reset lock</button>
       </div>
 
       <div className="ctl-row">
-        <button className={flyHere.armed ? "mini primary" : "mini"} disabled={blocked || v?.mode !== "GUIDED"}
-          title={v?.mode !== "GUIDED" ? "Switch to GUIDED first" : "Arm, then click the map to send a GUIDED goal there"}
+        {/* Latches on: every map click retargets, so rerouting is one click, not
+            a re-arm each time. No GUIDED gate — DO_REPOSITION carries the
+            "switch to guided" flag, so the click takes the plane out of a chase
+            (which the goto cancels) or out of AUTO/RTL by itself. */}
+        <button className={flyHere.armed ? "mini toggle on" : "mini"} disabled={blocked}
+          title="Latch on, then click the map to fly there. Each click retargets and overrides a running chase. Esc or click again to stop."
           onClick={() => setFlyHere({ armed: !flyHere.armed })}>
-          {flyHere.armed ? "Click map…" : "Fly here"}
+          {flyHere.armed ? "Fly here ON" : "Fly here"}
         </button>
         <input className="alt-in" type="number" title="GUIDED target altitude (m)"
           value={flyHere.alt} onChange={(e) => setFlyHere({ alt: Number(e.target.value) })} />
@@ -181,7 +191,7 @@ export default function BehaviorPanel({ compact = false }: { compact?: boolean }
           value={flyHere.throttle}
           onChange={(e) => setFlyHere({ throttle: Math.max(0, Math.min(100, Number(e.target.value))) })} />
         <span className="unit">% thr</span>
-        {flyHere.armed && <span className="hint">click a point on the map</span>}
+        {flyHere.armed && <span className="hint">click the map to (re)target · Esc to stop</span>}
       </div>
       {flyHereStatus && (
         <div className={flyHereStatus.ok ? "note note-ok" : "note note-bad"}>{flyHereStatus.text}</div>

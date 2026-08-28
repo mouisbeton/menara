@@ -7,7 +7,7 @@
 prefix: plane1
 
 # Our team number (used to filter ourselves out of the combined-telemetry list).
-team_number: 52          # assigned by the referees; server_comm adopts the
+team_number: 39          # assigned by the referees; server_comm adopts the
                          # authoritative value from the login response
 
 # Web server the dashboard is served on.
@@ -38,6 +38,14 @@ plane_host: ""
 # Map tile cache.
 tiles:
   cache_dir: ""   # empty => ~/.cache/menara/tiles
+
+# Session recording. Every websocket event the dashboard receives plus every
+# operator command is appended to a JSONL file that the dashboard can replay.
+# Recording starts with the backend; stop it from the Replay panel.
+recording:
+  enabled: true
+  dir: ""         # empty => ~/.local/share/menara/recordings
+  max_mb: 512     # roll to a new file past this size (a flight is ~15 MB/hour)
 
 # Parameter-editor metadata. The live parameter list always comes from the
 # aircraft; these files only supply what a value MEANS. Empty => the copies

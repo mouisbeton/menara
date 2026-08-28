@@ -81,6 +81,59 @@ ros2 run menara ros_cam_to_rtsp --topic /plane1/camera --name cam   # terminal 2
 **No camera at all** — set the RTSP URL to go2rtc's synthetic source
 `ffmpeg:virtual?video=testsrc#video=h264` to verify the player end-to-end.
 
+## Recording & playback
+
+Every websocket event the dashboard receives, plus every operator command, is
+appended to a JSONL file — one JSON object per line — that the dashboard can
+replay. Recording taps `Hub.publish`, the single point all UI-visible state
+already flows through, so a recording is by construction what the operator saw;
+playback feeds the same events back into the frontend store, which is a pure
+fold over that stream, so there is no second rendering path to keep in step.
+
+Recording **starts with the backend** (a flight where somebody forgot to press
+Record is a flight nobody can review). Files land in
+`~/.local/share/menara/recordings/`, about 15 MB per flight hour. Stop, list and
+open them from *Setup → Recording*.
+
+```yaml
+recording:
+  enabled: true
+  dir: ""          # empty => ~/.local/share/menara/recordings
+  max_mb: 512      # roll to a new file past this size
+```
+
+Playback runs **entirely in the browser**: open a recording from the Setup panel
+and a transport bar appears above the tabs (play/pause, scrub, 0.5×–16×, wall
+clock at the cursor). *Open a .jsonl file…* takes a recording copied off the
+GCS, so a flight can be reviewed on a laptop that was never connected to the
+aircraft — map tiles come from the on-disk cache, so it works offline. Nothing
+in the replay path can reach the aircraft.
+
+Scrubbing backwards re-folds the recording from the start, which costs about
+160 ms on an hour-long flight and is coalesced to one re-fold per frame while
+dragging. Forward seeks just continue the fold and are instant.
+
+What is **not** in a recording: camera video (the stream only carries camera
+health — record it separately with go2rtc and line it up on the header's
+`started` wall clock), and the FC parameter table except as snapshotted whenever
+someone opens the Params tab.
+
+The format is deliberately uncompressed. One object per line means a recording
+cut off by a power loss still replays right up to the last flushed second, which
+a truncated gzip stream does not; `gzip` the archives afterwards if you like.
+
+```
+{"type":"header","v":1,"started":1756112233.4,"config":{...}}
+{"t":0.0,"wall":1756112233.4,"e":{"type":"snapshot","name":"geofence","data":{...}}}
+{"t":12.34,"wall":1756112245.7,"e":{"type":"telemetry","data":{...}}}
+{"t":19.02,"wall":1756112252.4,"e":{"type":"command","method":"POST",
+  "path":"/api/vehicle/mode","body":{"mode":"GUIDED"},"status":200,"ms":41.2}}
+```
+
+REST endpoints: `GET/POST /api/recording{,/start,/stop}`, `GET /api/recordings`,
+`GET /api/recordings/{name}` (the in-progress file downloads too — it is flushed
+every second, so a review can start while the aircraft is still up).
+
 ## Field mode
 
 See `PLAN.md` → *Remote link*. On the mini PC run `tools/plane_link.sh` (zenoh

@@ -10,6 +10,7 @@ import type {
   JammingArea,
   KamikazeStatus,
   LinkState,
+  PlaneServerLink,
   QrCoord,
   ServerHealth,
   StatusTextEvent,
@@ -54,7 +55,10 @@ interface ServerState {
   jamming: JammingArea[];
   qr: QrCoord | null;
   adversaries: Adversary[];
+  // How this backend sees the referee server (ground link).
   health: ServerHealth | null;
+  // How the plane sees it, measured by server_comm. Preferred by the UI.
+  planeLink: PlaneServerLink | null;
 }
 
 // A fresh waypoint dropped on the map: plain WAYPOINT, rel-alt frame, 50 m.
@@ -124,6 +128,15 @@ const FENCE_DRAW_IDLE: FenceDraw = { active: false, inclusion: true, points: [] 
 // A fence polygon needs an interior; the FC rejects fewer than three vertices.
 export const MIN_FENCE_POINTS = 3;
 
+// Ruler: click points on the map to measure along a path. Purely a display
+// aid — it never touches the mission, the fence, or the aircraft.
+export interface MeasureState {
+  active: boolean;
+  points: [number, number][];
+}
+
+const MEASURE_IDLE: MeasureState = { active: false, points: [] };
+
 interface AppState {
   wsConnected: boolean;
   vehicle: VehicleStatus | null;
@@ -163,6 +176,9 @@ interface AppState {
   fenceDraft: FenceShape[];
   fenceDraw: FenceDraw;
 
+  // Map ruler (see MeasureState).
+  measure: MeasureState;
+
   // "Fly here": when armed, the next map click sends a GUIDED navigate goal.
   // throttle: cruise throttle % for the GUIDED goto; <= 0 = keep current.
   flyHere: { armed: boolean; alt: number; throttle: number };
@@ -194,6 +210,10 @@ interface AppState {
   setWsConnected: (v: boolean) => void;
   setConfig: (c: AppConfig) => void;
   ingest: (event: WsEvent) => void;
+  // Drop everything the event stream produced, keeping what the operator is
+  // editing. Playback rewinds with this, then re-folds from the recording's
+  // start; leaving playback uses it to clear the replay off the live view.
+  resetLive: () => void;
   clearTrail: () => void;
 
   setMissionDraft: (wps: Waypoint[]) => void;
@@ -222,35 +242,65 @@ interface AppState {
   undoFenceDrawPoint: () => void;
   commitFenceDraw: () => void;
   cancelFenceDraw: () => void;
+
+  toggleMeasure: () => void;
+  addMeasurePoint: (lat: number, lon: number) => void;
+  undoMeasurePoint: () => void;
+  clearMeasure: () => void;
 }
 
-export const useStore = create<AppState>((set) => ({
-  wsConnected: false,
+// Everything `ingest` writes, and nothing else: the mission/fence drafts and
+// the map gestures are the operator's work and a rewind must not throw them
+// away. A factory rather than a constant so no two resets share nested objects.
+type LiveState = Pick<
+  AppState,
+  | "vehicle"
+  | "mission"
+  | "trail"
+  | "log"
+  | "actions"
+  | "lastActionName"
+  | "server"
+  | "camera"
+  | "link"
+  | "geofence"
+  | "plannedPath"
+  | "kamikaze"
+>;
+
+const liveInitial = (): LiveState => ({
   vehicle: null,
   mission: { current_seq: 0, count: 0 },
   trail: [],
   log: [],
-  config: null,
   actions: {},
   lastActionName: null,
-  server: { jamming: [], qr: null, adversaries: [], health: null },
+  server: { jamming: [], qr: null, adversaries: [], health: null, planeLink: null },
   camera: null,
   link: null,
+  geofence: { shapes: [], count: 0 },
+  plannedPath: [],
+  kamikaze: null,
+});
+
+export const useStore = create<AppState>((set) => ({
+  ...liveInitial(),
+  wsConnected: false,
+  config: null,
   missionDraft: [],
   missionEdit: false,
-  geofence: { shapes: [], count: 0 },
   fenceDraft: [],
   fenceDraw: FENCE_DRAW_IDLE,
+  measure: MEASURE_IDLE,
   flyHere: { armed: false, alt: 50, throttle: 0 },
   navTarget: null,
   flyHereStatus: null,
   landPlan: LAND_PLAN_IDLE,
   kamikazeAim: KAMIKAZE_AIM_IDLE,
-  plannedPath: [],
-  kamikaze: null,
 
   setWsConnected: (v) => set({ wsConnected: v }),
   setConfig: (c) => set({ config: c }),
+  resetLive: () => set(liveInitial()),
   clearTrail: () => set({ trail: [] }),
 
   setMissionDraft: (wps) => set({ missionDraft: wps }),
@@ -305,6 +355,9 @@ export const useStore = create<AppState>((set) => ({
         inclusion,
         points: s.fenceDraw.active ? s.fenceDraw.points : [],
       },
+      // Mirror of toggleMeasure: the ruler also eats map clicks, so only one of
+      // the two can be armed at a time.
+      measure: s.measure.active ? MEASURE_IDLE : s.measure,
     })),
   addFenceDrawPoint: (lat, lon) =>
     set((s) => ({ fenceDraw: { ...s.fenceDraw, points: [...s.fenceDraw.points, [lat, lon]] } })),
@@ -321,6 +374,22 @@ export const useStore = create<AppState>((set) => ({
       return { fenceDraft: [...s.fenceDraft, shape], fenceDraw: FENCE_DRAW_IDLE };
     }),
   cancelFenceDraw: () => set({ fenceDraw: FENCE_DRAW_IDLE }),
+
+  // Arming the ruler disarms fence drawing: both consume map clicks, and a
+  // click that did two things at once is never what was meant.
+  toggleMeasure: () =>
+    set((s) => {
+      const active = !s.measure.active;
+      return {
+        measure: active ? { active: true, points: [] } : MEASURE_IDLE,
+        fenceDraw: active ? FENCE_DRAW_IDLE : s.fenceDraw,
+      };
+    }),
+  addMeasurePoint: (lat, lon) =>
+    set((s) => ({ measure: { ...s.measure, points: [...s.measure.points, [lat, lon]] } })),
+  undoMeasurePoint: () =>
+    set((s) => ({ measure: { ...s.measure, points: s.measure.points.slice(0, -1) } })),
+  clearMeasure: () => set((s) => ({ measure: { ...s.measure, points: [] } })),
 
   ingest: (event) =>
     set((s) => {
@@ -396,6 +465,16 @@ export const useStore = create<AppState>((set) => ({
                 server: {
                   ...s.server,
                   health: { ok: d.ok, url: d.url, latency_ms: d.latency_ms, servertime: d.servertime, error: d.error },
+                },
+              };
+            case "plane_link":
+              return {
+                server: {
+                  ...s.server,
+                  planeLink: {
+                    ok: d.ok, latency_ms: d.latency_ms, url: d.url,
+                    error: d.error, at: Date.now(),
+                  },
                 },
               };
             default:

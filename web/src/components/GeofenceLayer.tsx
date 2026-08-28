@@ -3,9 +3,12 @@ import { Circle, CircleMarker, Marker, Polygon, Polyline, Tooltip, useMapEvents 
 import L from "leaflet";
 import { useStore } from "../state/store";
 import type { FenceShape } from "../api/types";
+import { destination } from "../mission/geo";
 
-// Inclusion = stay inside (green), exclusion = stay out (red). Same colour
-// language as the rest of the map: green is where the aircraft may be.
+// One rule, both directions: RED IS WHERE THE AIRCRAFT MAY NOT BE. For an
+// exclusion that is the inside of the shape; for an inclusion it is everything
+// OUTSIDE it. Shading the forbidden side rather than the permitted one is what
+// makes the two kinds readable at a glance without consulting a legend.
 const INCLUSION = "#147d4e";
 const EXCLUSION = "#c62f22";
 
@@ -13,20 +16,78 @@ function shapeColor(inclusion: boolean): string {
   return inclusion ? INCLUSION : EXCLUSION;
 }
 
-// The live fence on the aircraft is drawn thin and hollow; the draft is drawn
-// solid on top. When they agree that reads as one fence, and when they differ
-// the operator can see exactly what a Write would change.
-function liveStyle(inclusion: boolean) {
-  return { color: shapeColor(inclusion), weight: 1.5, opacity: 0.55, fill: false, dashArray: "4 4" };
+// A ring big enough to cover any view, used as the outer ring of the
+// inclusion shading so the fence itself can be punched out of it as a hole.
+// Latitude stops at Web Mercator's limit (~85.05) — beyond that the projection
+// diverges and Leaflet renders the ring badly.
+const WORLD_RING: [number, number][] = [
+  [-85, -180],
+  [-85, 180],
+  [85, 180],
+  [85, -180],
+];
+
+// Leaflet paths render with fill-rule evenodd, so [outer, inner] is a hole
+// regardless of which way either ring winds — no need to reverse anything.
+function outsideOf(ring: [number, number][]): [number, number][][] {
+  return [WORLD_RING, ring];
 }
 
-function draftStyle(inclusion: boolean) {
+// A circle as a polygon ring, so an inclusion circle can be punched out of the
+// shading the same way a polygon is (L.Circle cannot carry a hole).
+function circleRing(lat: number, lon: number, radiusM: number, steps = 64): [number, number][] {
+  const out: [number, number][] = [];
+  for (let i = 0; i < steps; i += 1) {
+    out.push(destination([lat, lon], (360 * i) / steps, radiusM));
+  }
+  return out;
+}
+
+// Inclusion boundaries are drawn heavier: with the forbidden side shaded, the
+// boundary is the thing the operator actually flies to, not just a fill edge.
+const INCLUSION_WEIGHT = 4;
+const EXCLUSION_WEIGHT = 2;
+
+const SHADE_OPACITY = 0.16;
+
+// The live fence on the aircraft is drawn thin, dashed and hollow; the draft is
+// drawn solid on top. When they agree that reads as one fence, and when they
+// differ the operator can see exactly what a Write would change.
+function liveStyle(inclusion: boolean) {
   return {
     color: shapeColor(inclusion),
-    weight: 2,
-    fillColor: shapeColor(inclusion),
-    fillOpacity: inclusion ? 0.06 : 0.16,
+    weight: inclusion ? 2.5 : 1.5,
+    opacity: 0.55,
+    fill: false,
+    dashArray: "4 4",
   };
+}
+
+// Inclusion carries no fill of its own — the red shading outside it is drawn as
+// a separate path (see InclusionShade), so filling the interior too would just
+// mute the boundary.
+function draftStyle(inclusion: boolean) {
+  return inclusion
+    ? { color: INCLUSION, weight: INCLUSION_WEIGHT, fill: false }
+    : {
+        color: EXCLUSION,
+        weight: EXCLUSION_WEIGHT,
+        fillColor: EXCLUSION,
+        fillOpacity: SHADE_OPACITY,
+      };
+}
+
+/** Red everywhere except inside `ring` — the forbidden side of an inclusion. */
+function InclusionShade({ ring }: { ring: [number, number][] }) {
+  return (
+    <Polygon
+      positions={outsideOf(ring)}
+      // stroke:false — the outer ring is a rendering device, not a boundary;
+      // stroking it would draw a box around the world.
+      pathOptions={{ stroke: false, fillColor: EXCLUSION, fillOpacity: SHADE_OPACITY }}
+      interactive={false}
+    />
+  );
 }
 
 function vertexIcon(color: string): L.DivIcon {
@@ -64,6 +125,9 @@ function ShapeShell({ shape, draft, index }: { shape: FenceShape; draft: boolean
     const inc = shape.inclusion;
     return (
       <>
+        {/* Only the draft shades: with both the live copy and the draft shading
+            the same area the reds would stack into a darker, meaningless tone. */}
+        {draft && inc && shape.points.length >= 3 && <InclusionShade ring={shape.points} />}
         <Polygon positions={shape.points} pathOptions={draft ? draftStyle(inc) : liveStyle(inc)}>
           <Tooltip sticky>{label(shape)} · {shape.points.length} pts</Tooltip>
         </Polygon>
@@ -91,13 +155,18 @@ function ShapeShell({ shape, draft, index }: { shape: FenceShape; draft: boolean
 
   if (shape.kind === "circle") {
     return (
-      <Circle
-        center={[shape.lat, shape.lon]}
-        radius={shape.radius}
-        pathOptions={draft ? draftStyle(shape.inclusion) : liveStyle(shape.inclusion)}
-      >
-        <Tooltip sticky>{label(shape)} · {shape.radius.toFixed(0)} m</Tooltip>
-      </Circle>
+      <>
+        {draft && shape.inclusion && shape.radius > 0 && (
+          <InclusionShade ring={circleRing(shape.lat, shape.lon, shape.radius)} />
+        )}
+        <Circle
+          center={[shape.lat, shape.lon]}
+          radius={shape.radius}
+          pathOptions={draft ? draftStyle(shape.inclusion) : liveStyle(shape.inclusion)}
+        >
+          <Tooltip sticky>{label(shape)} · {shape.radius.toFixed(0)} m</Tooltip>
+        </Circle>
+      </>
     );
   }
 

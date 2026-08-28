@@ -29,13 +29,15 @@ function MissionLayerInner() {
   const landing = useStore((s) => s.landPlan.stage !== "idle");
   const aiming = useStore((s) => s.kamikazeAim.armed);
   const fencing = useStore((s) => s.fenceDraw.active);
+  const measuring = useStore((s) => s.measure.active);
 
   useMapEvents({
     click(e) {
-      // "Fly here", autoland placement, kamikaze aiming and fence drawing take
-      // the click when active, so a click meant for them never also adds a
-      // waypoint.
-      if (edit && !flyHereArmed && !landing && !aiming && !fencing) addWaypoint(e.latlng.lat, e.latlng.lng);
+      // "Fly here", autoland placement, kamikaze aiming, fence drawing and the
+      // ruler take the click when active, so a click meant for them never also
+      // adds a waypoint.
+      if (edit && !flyHereArmed && !landing && !aiming && !fencing && !measuring)
+        addWaypoint(e.latlng.lat, e.latlng.lng);
     },
   });
 

@@ -29,10 +29,25 @@ this script on the right side of it:
   * Its own send rate is gated by protocol.TELEMETRY_MIN_INTERVAL_S, the same
     constant server_comm uses.
 
+Where the position comes from
+-----------------------------
+With --elrs-listen, the ELRS radio downlink (elrs-telem/) is used in preference
+to the frozen sample. That link does not use LTE at all, so during exactly the
+outage this script exists for it is usually still delivering a LIVE position. It
+only changes WHAT is sent, never WHEN: the trigger above is unchanged, so the
+plane stays the only publisher while its own link is up.
+
+    1. live ELRS   position fresher than --elrs-stale-sec, GPS fix 3D or better
+    2. frozen ROS  the last /{prefix}/telemetry seen (the behaviour without the flag)
+    3. nothing     neither was ever seen
+
 Run it (needs the ROS environment the GCS already uses):
 
     export MIRAKSA_SERVER_USER=... MIRAKSA_SERVER_PASS=...
     python3 telemetry_failover.py --server-url https://savasaniha.teknofest.org
+
+    # With the ELRS backup link as the position source:
+    python3 telemetry_failover.py --elrs-listen 127.0.0.1:14550
 
     # See what it WOULD send, without touching the server:
     python3 telemetry_failover.py --dry-run
@@ -55,6 +70,17 @@ from std_msgs.msg import Float64
 from gece_es import protocol
 from gece_es.msg import TelemetryDetailed
 
+# elrs-telem/ is a plain directory at the workspace root, not a ROS package --
+# same sys.path idiom its own listener.py uses.
+sys.path.insert(0, os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(
+        os.path.dirname(os.path.abspath(__file__))))), "elrs-telem"))
+import elrs_source  # noqa: E402
+
+# GPS_FIX_TYPE_3D_FIX. Below this the position is not worth a scoring packet,
+# and the ELRS README makes the fix a gate on sending at all.
+MIN_GPS_FIX = 3
+
 
 def _offset_from(server_secs_into_day: float, local_epoch: float) -> float:
     """(server clock - our clock), in seconds. Same math as
@@ -66,6 +92,12 @@ def _offset_from(server_secs_into_day: float, local_epoch: float) -> float:
     elif offset < -43200.0:
         offset += 86400.0
     return offset
+
+
+def _or_zero(value):
+    """MAVLink reports "unknown" as an absent message or a sentinel; either way
+    the packet needs a number. protocol.encode_telemetry clamps from there."""
+    return 0.0 if value is None else value
 
 
 def load_credentials(user_env: str, pass_env: str, path: str):
@@ -106,6 +138,17 @@ class TelemetryFailover(Node):
 
         self._failing_over = False
         self._sent = 0
+        self._last_source = None
+
+        # Optional second position source. Bound before the ROS subscriptions so
+        # a port clash fails the node outright: a backup link that silently did
+        # not come up is the one failure nothing later would tell you about.
+        self._elrs = None
+        if args.elrs_listen:
+            host, port = elrs_source.parse_endpoint(args.elrs_listen)
+            self._elrs = elrs_source.ElrsSource(
+                host, port, logger=self.get_logger().info)
+            self._elrs.start()
 
         ns = "/" + args.prefix.strip("/")
         self.create_subscription(TelemetryDetailed, f"{ns}/telemetry",
@@ -121,9 +164,11 @@ class TelemetryFailover(Node):
         self._worker.start()
 
         mode = "DRY RUN — nothing will be sent" if args.dry_run else args.server_url
+        via = (f"live ELRS on {args.elrs_listen}, frozen sample as the floor"
+               if self._elrs is not None else "frozen sample only")
         self.get_logger().info(
             f"telemetry failover armed: watching {ns}/telemetry, "
-            f"stale after {args.stale_sec:.1f}s -> {mode}")
+            f"stale after {args.stale_sec:.1f}s -> {mode} ({via})")
 
     # --- ROS callbacks --------------------------------------------------------
 
@@ -227,6 +272,62 @@ class TelemetryFailover(Node):
                 (time.time() + self._servertime_offset) % 86400.0),
         )
 
+    def _elrs_fields(self):
+        """Live ELRS position, or None when it is absent, stale or GPS-gated.
+
+        The GPS gate is not defensive decoration: the capture this was built
+        against sits at fix_type 0 with lat/lon still populated, so an ungated
+        read would happily report a bench position as a flight position.
+        """
+        if self._elrs is None:
+            return None
+        f = self._elrs.latest()
+        if f.lat is None or f.position_age_s is None:
+            return None
+        if f.position_age_s > self.args.elrs_stale_sec:
+            return None
+        if f.gps_fix is None or f.gps_fix < MIN_GPS_FIX:
+            return None
+        return f
+
+    def _build_elrs_packet(self, f):
+        """A LIVE packet from the radio downlink.
+
+        Same two exceptions as the frozen path, for the same reasons: the lock
+        claim is dropped, and gps_saati is a real clock. Here gps_saati comes
+        from SYSTEM_TIME, the GPS receiver's own UTC -- not this laptop's clock,
+        and not GPS_RAW_INT.time_usec, which is time-since-boot on ArduPilot.
+
+        `iha_irtifa` is GLOBAL_POSITION_INT.relative_alt, altitude above HOME,
+        which is AGL only over flat terrain at home elevation. That is the same
+        approximation the ROS path already makes, so failing over does not change
+        what the number means.
+        """
+        gps_time = (protocol.encode_time(*f.gps_time_hms) if f.gps_time_hms
+                    else protocol.encode_time_from_seconds(
+                        (time.time() + self._servertime_offset) % 86400.0))
+        return protocol.encode_telemetry(
+            team_number=self.team_number,
+            lat=f.lat,
+            lon=f.lon,
+            alt_agl_m=f.alt_agl_m,
+            pitch_deg=_or_zero(f.pitch_deg),
+            yaw_deg=_or_zero(f.yaw_deg),
+            roll_deg=_or_zero(f.roll_deg),
+            speed_mps=_or_zero(f.speed_mps),
+            battery_pct=_or_zero(f.battery_pct),
+            autonomous=bool(f.autonomous),
+            locking=False,
+            gps_time=gps_time,
+        )
+
+    def _next_packet(self, latest):
+        """(packet, source) for this tick. Live ELRS wins; frozen is the floor."""
+        f = self._elrs_fields()
+        if f is not None:
+            return self._build_elrs_packet(f), "ELRS"
+        return self._build_packet(latest), "frozen"
+
     # --- worker ---------------------------------------------------------------
 
     def _run(self) -> None:
@@ -248,8 +349,9 @@ class TelemetryFailover(Node):
                     f"taking over telemetry to the server")
             elif not stale and self._failing_over:
                 self._failing_over = False
+                self._last_source = None
                 self.get_logger().info(
-                    f"plane link back — stopping after {self._sent} stale "
+                    f"plane link back — stopping after {self._sent} failover "
                     f"packet(s); the Pi is publishing again")
 
             if self._failing_over and latest is not None and now >= next_send:
@@ -258,14 +360,14 @@ class TelemetryFailover(Node):
                 # 2 Hz outright, so drifting a little under the target rate is
                 # free while bursting to catch up is not.
                 next_send = now + protocol.TELEMETRY_MIN_INTERVAL_S
-                packet = None
+                packet = source = None
                 if self.args.dry_run:
-                    packet = self._build_packet(latest)
+                    packet, source = self._next_packet(latest)
                 elif self.logged_in or self._login():
                     # Built only AFTER the session exists: login is what tells
                     # us our team number, and the server rejects a packet whose
                     # takim_numarasi is not the session's (error code 10).
-                    packet = self._build_packet(latest)
+                    packet, source = self._next_packet(latest)
                     self._post_telemetry(packet)
                 # packet is None only when we could not get a session at all;
                 # the next tick retries the login.
@@ -273,12 +375,18 @@ class TelemetryFailover(Node):
                     self._sent += 1
                     if self.args.dry_run:
                         self.get_logger().info(f"[dry-run] would send {packet}")
-                    if self._sent == 1 or self._sent % 15 == 0:
+                    # A source change mid-outage is worth saying immediately:
+                    # it is the difference between cover that tracks the aircraft
+                    # and cover that is a pin on its last known position.
+                    changed = source != self._last_source
+                    self._last_source = source
+                    if changed or self._sent == 1 or self._sent % 15 == 0:
+                        age = ("live" if source == "ELRS"
+                               else f"frozen {now - last_rx:.0f}s ago")
                         self.get_logger().warning(
-                            f"stale telemetry #{self._sent}: "
+                            f"{source} telemetry #{self._sent}: "
                             f"{packet['iha_enlem']:.6f},{packet['iha_boylam']:.6f} "
-                            f"alt {packet['iha_irtifa']:.0f} m "
-                            f"(frozen {now - last_rx:.0f}s ago)")
+                            f"alt {packet['iha_irtifa']:.0f} m ({age})")
 
             # 10 Hz: fast enough that the send deadline above is not coarsely
             # quantised, and that a returning plane disarms failover promptly.
@@ -287,6 +395,8 @@ class TelemetryFailover(Node):
     def shutdown(self) -> None:
         self._stop.set()
         self._worker.join(timeout=2.0)
+        if self._elrs is not None:
+            self._elrs.stop()
 
 
 def parse_args(argv):
@@ -302,6 +412,13 @@ def parse_args(argv):
                         "(default: 5)")
     p.add_argument("--timeout", type=float, default=3.0,
                    help="HTTP request timeout, seconds (default: 3)")
+    p.add_argument("--elrs-listen", default="", metavar="HOST:PORT",
+                   help="accept the elrs-telem relay here (e.g. 127.0.0.1:14550) "
+                        "and prefer its live position over the frozen one. "
+                        "Off by default")
+    p.add_argument("--elrs-stale-sec", type=float, default=3.0,
+                   help="age past which an ELRS position is not used "
+                        "(default: 3)")
     p.add_argument("--username-env", default="MIRAKSA_SERVER_USER")
     p.add_argument("--password-env", default="MIRAKSA_SERVER_PASS")
     p.add_argument("--credentials-file", default="",

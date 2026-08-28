@@ -36,6 +36,10 @@ DEFAULTS: dict[str, Any] = {
                "player": "webrtc"},
     "plane_host": "",
     "tiles": {"cache_dir": ""},
+    # Session recording (see recorder.py). Starts with the backend so a flight
+    # is never lost to a forgotten button. Empty dir => the default under
+    # ~/.local/share/menara/recordings.
+    "recording": {"enabled": True, "dir": "", "max_mb": 512},
     # Parameter-editor metadata. Empty paths fall back to the files installed
     # with the package (config/params/); lua_dirs likewise falls back to the
     # bacok package's scripts, which is where this airframe's script params are

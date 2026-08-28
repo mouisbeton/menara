@@ -6,6 +6,8 @@ import type {
   MissionMeta,
   ParamsData,
   ParamWriteResult,
+  RecordingsList,
+  RecordingStatus,
   ServerHealth,
   Waypoint,
   WsEvent,
@@ -98,11 +100,22 @@ export const api = {
       }),
     chase: (target_team_number: number) =>
       jsonFetch("/api/actions/chase", { method: "POST", body: JSON.stringify({ target_team_number }) }),
-    navigate: (lat: number, lon: number, alt: number, throttle = -1) =>
-      jsonFetch("/api/actions/navigate", { method: "POST", body: JSON.stringify({ lat, lon, alt, throttle }) }),
+    // override: stop a running chase/behaviour first rather than being refused.
+    // The map click sets it — rerouting away from a border must not need the
+    // operator to hit Cancel and then click again.
+    navigate: (lat: number, lon: number, alt: number, throttle = -1, override = false) =>
+      jsonFetch("/api/actions/navigate", {
+        method: "POST",
+        body: JSON.stringify({ lat, lon, alt, throttle, override }),
+      }),
     kamikaze: (lat: number, lon: number, alt = 0) =>
       jsonFetch("/api/actions/kamikaze", { method: "POST", body: JSON.stringify({ lat, lon, alt }) }),
     cancel: () => jsonFetch("/api/actions/current", { method: "DELETE" }),
+  },
+  // mripat's 4 s lock timer: zero the accumulated progress so a streak ripening
+  // on the wrong target cannot turn into a lock.
+  lock: {
+    reset: () => jsonFetch<{ success: boolean; message: string }>("/api/lock/reset", { method: "POST" }),
   },
   server: {
     getConfig: () => jsonFetch<ServerConfig>("/api/server-config"),
@@ -121,6 +134,18 @@ export const api = {
       stream_name?: string;
       player?: "webrtc" | "mjpeg";
     }) => jsonFetch("/api/camera-config", { method: "PUT", body: JSON.stringify(patch) }),
+  },
+  recording: {
+    status: () => jsonFetch<RecordingStatus>("/api/recording"),
+    start: () => jsonFetch<RecordingStatus>("/api/recording/start", { method: "POST" }),
+    stop: () => jsonFetch<RecordingStatus>("/api/recording/stop", { method: "POST" }),
+    list: () => jsonFetch<RecordingsList>("/api/recordings"),
+    // Not jsonFetch: the body is JSONL, and an hour of flight is tens of MB.
+    download: async (name: string): Promise<string> => {
+      const res = await fetch(`/api/recordings/${encodeURIComponent(name)}`);
+      if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+      return res.text();
+    },
   },
 };
 

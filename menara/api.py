@@ -10,26 +10,28 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from pathlib import Path
 from typing import Optional
 
 from fastapi import Body, FastAPI, Response, WebSocket, WebSocketDisconnect
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from menara import geofence, missions
 from menara.params_meta import MetaStore
+from menara.recorder import Recorder, list_recordings, resolve
 from menara.server_client import ServerClient
 from menara.camera import CameraManager
 from menara.tiles import TileCache
 from menara.link import LinkMonitor
 
 
-async def _svc(fn, *args):
+async def _svc(fn, *args, **kwargs):
     """Run a blocking ROS service wrapper off the event loop; map failures to
     a 504 JSON response instead of a 500 stack trace."""
     try:
-        return await asyncio.to_thread(fn, *args)
+        return await asyncio.to_thread(lambda: fn(*args, **kwargs))
     except Exception as exc:  # TimeoutError and anything the call raises
         logging.getLogger("menara").warning("service call %s failed: %s", getattr(fn, "__name__", fn), exc)
         return JSONResponse({"error": str(exc)}, status_code=504)
@@ -54,6 +56,9 @@ class Hub:
     def __init__(self):
         self.loop: Optional[asyncio.AbstractEventLoop] = None
         self._clients: set[WebSocket] = set()
+        # Set by create_app. Every event the dashboard is about to be sent is
+        # teed here, so a recording is by construction what the operator saw.
+        self.recorder = None
         # Retain the latest of these event types so a fresh client gets state
         # immediately instead of waiting for the next tick.
         self._retained: dict[str, dict] = {}
@@ -63,6 +68,11 @@ class Hub:
 
     def publish(self, event: dict) -> None:
         """Thread-safe. Called from the ROS executor thread and the server poller."""
+        # Tee first, before retention or the no-clients early return: what gets
+        # recorded must not depend on whether a browser happened to be open.
+        rec = self.recorder
+        if rec is not None:
+            rec.write(event)
         etype = event.get("type")
         if etype == "server":
             # Retain each server sub-feed separately so a fresh client gets
@@ -111,6 +121,8 @@ def create_app(node, cfg, hub: Hub, web_dir: Optional[str] = None) -> FastAPI:
     camera = CameraManager(cfg, hub)
     tiles = TileCache(cfg.tiles_cache_dir())
     link = LinkMonitor(cfg, hub, node)
+    recorder = Recorder(cfg)
+    hub.recorder = recorder
     meta_paths = cfg.param_meta_paths()
     param_meta = MetaStore(meta_paths["pdef_path"], meta_paths["defaults_path"],
                            meta_paths["lua_dirs"])
@@ -125,6 +137,11 @@ def create_app(node, cfg, hub: Hub, web_dir: Optional[str] = None) -> FastAPI:
         await server.start()
         await camera.start()
         await link.start()
+        # Recording starts with the backend rather than on a button: a flight
+        # where somebody forgot to press Record is a flight nobody can review.
+        if recorder.enabled():
+            recorder.start()
+            _record_state()
 
     @app.on_event("shutdown")
     async def _shutdown():
@@ -132,6 +149,36 @@ def create_app(node, cfg, hub: Hub, web_dir: Optional[str] = None) -> FastAPI:
         await camera.stop()
         await link.stop()
         await tiles.close()
+        await asyncio.to_thread(recorder.stop)
+
+    def _record_state() -> None:
+        """Seed a fresh recording with the state the event stream never
+        carries, so a replay stands on its own instead of needing a live
+        backend. All cheap in-process reads -- no service calls, which at
+        startup would block on an FCU that is not connected yet."""
+        recorder.snapshot("config", _public_config(cfg), seed=True)
+        recorder.snapshot("vehicle", node.status(), seed=True)
+        recorder.snapshot("mission", node.mission_json(), seed=True)
+        recorder.snapshot("geofence", node.geofence_json(), seed=True)
+
+    # Operator commands never reach the Hub -- arm, mode, mission push, fly-here
+    # and param writes are REST POSTs. Post-flight "who commanded that, when" is
+    # half of what a recording is for, so they go into the same file.
+    @app.middleware("http")
+    async def _record_commands(request, call_next):
+        # Reads are skipped: dashboard polling would bury the commands.
+        if request.method == "GET" or not request.url.path.startswith("/api/"):
+            return await call_next(request)
+        raw = await request.body()
+        started = time.perf_counter()
+        response = await call_next(request)
+        try:
+            body = json.loads(raw) if raw else None
+        except ValueError:
+            body = raw[:512].decode("utf-8", "replace")
+        recorder.command(request.method, request.url.path, body,
+                         response.status_code, (time.perf_counter() - started) * 1000)
+        return response
 
     @app.get("/api/status")
     async def status():
@@ -223,7 +270,7 @@ def create_app(node, cfg, hub: Hub, web_dir: Optional[str] = None) -> FastAPI:
         params = await _svc(node.param_list)
         if isinstance(params, JSONResponse):
             return params
-        return {
+        payload = {
             # Live reading last: metadata must never shadow name/value/type.
             "params": [{**param_meta.get(p["name"]), **p} for p in params],
             "meta": param_meta.stats(),
@@ -232,6 +279,10 @@ def create_app(node, cfg, hub: Hub, web_dir: Optional[str] = None) -> FastAPI:
             # for "the aircraft no longer has those params".
             "pull": pull,
         }
+        # The table is only known when somebody asks for it, so the recording
+        # captures it as of the moment the operator looked.
+        recorder.snapshot("params", payload)
+        return payload
 
     @app.post("/api/params/refresh")
     async def refresh_params():
@@ -301,9 +352,12 @@ def create_app(node, cfg, hub: Hub, web_dir: Optional[str] = None) -> FastAPI:
     async def action_navigate(payload: dict = Body(...)):
         # "Fly here" = ArduPilot guided goto via MAV_CMD_DO_REPOSITION, with an
         # optional throttle-% (DO_CHANGE_SPEED); throttle <= 0 = keep current.
+        # override=true (the map-click path) cancels a running chase/behaviour
+        # first instead of refusing, so a click can steer the plane off a border.
         return await _svc(node.goto_reposition, float(payload["lat"]), float(payload["lon"]),
                           float(payload.get("alt", 50.0)),
-                          float(payload.get("throttle", -1.0)))
+                          float(payload.get("throttle", -1.0)),
+                          override=bool(payload.get("override", False)))
 
     @app.post("/api/actions/kamikaze")
     async def action_kamikaze(payload: dict = Body(...)):
@@ -313,6 +367,11 @@ def create_app(node, cfg, hub: Hub, web_dir: Optional[str] = None) -> FastAPI:
     @app.delete("/api/actions/current")
     async def cancel_action():
         return await _act(node.cancel_action)
+
+    # --- vision lock timer (mripat) ---
+    @app.post("/api/lock/reset")
+    async def reset_lock():
+        return await _svc(node.reset_lock)
 
     # --- competition server integration ---
     @app.get("/api/server-config")
@@ -374,6 +433,36 @@ def create_app(node, cfg, hub: Hub, web_dir: Optional[str] = None) -> FastAPI:
     @app.get("/api/camera/health")
     async def camera_health():
         return camera.health()
+
+    # --- session recording ---
+    @app.get("/api/recording")
+    async def recording_status():
+        return recorder.status()
+
+    @app.post("/api/recording/start")
+    async def recording_start():
+        status = recorder.start()
+        _record_state()
+        return status
+
+    @app.post("/api/recording/stop")
+    async def recording_stop():
+        return await asyncio.to_thread(recorder.stop)
+
+    @app.get("/api/recordings")
+    async def recordings_list():
+        return {"dir": str(recorder.dir()),
+                "recordings": await asyncio.to_thread(list_recordings, recorder.dir()),
+                "current": recorder.status()}
+
+    @app.get("/api/recordings/{name}")
+    async def recording_download(name: str):
+        # The in-progress file is downloadable too: it is flushed every second,
+        # so a review can start while the aircraft is still flying.
+        path = resolve(recorder.dir(), name)
+        if path is None:
+            return JSONResponse({"error": "no such recording"}, status_code=404)
+        return FileResponse(path, media_type="application/x-ndjson", filename=name)
 
     # --- map tiles (cache proxy) ---
     @app.get("/tiles/{layer}/{z}/{x}/{y}.png")

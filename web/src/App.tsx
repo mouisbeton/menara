@@ -8,7 +8,10 @@ import FlyPanel from "./components/FlyPanel";
 import ServerPanel from "./components/ServerPanel";
 import CameraSettings from "./components/CameraSettings";
 import ConsoleWindow from "./components/ConsoleWindow";
+import ReplayBar from "./components/ReplayBar";
+import ReplayPanel from "./components/ReplayPanel";
 import { api, WsClient } from "./api/client";
+import { usePlayback } from "./state/playback";
 import { useStore } from "./state/store";
 
 // Few tabs on purpose. "Fly" is the monitor-and-control view (camera + control
@@ -23,15 +26,20 @@ export default function App() {
   const setWsConnected = useStore((s) => s.setWsConnected);
   const setConfig = useStore((s) => s.setConfig);
   const ingest = useStore((s) => s.ingest);
+  // While a recording is open the player owns the store; a live socket writing
+  // into it at the same time would interleave the aircraft with the replay.
+  const replaying = usePlayback((s) => s.recording !== null);
 
   useEffect(() => {
     api.config().then(setConfig).catch(() => undefined);
+  }, [setConfig]);
+
+  useEffect(() => {
+    if (replaying) return;
     const client = new WsClient(ingest, setWsConnected);
     client.start();
     return () => client.stop();
-  }, [ingest, setWsConnected, setConfig]);
-
-  const link = useStore((s) => s.link);
+  }, [replaying, ingest, setWsConnected]);
 
   return (
     <div className="app">
@@ -50,13 +58,7 @@ export default function App() {
           ))}
         </nav>
       </header>
-      {link?.lost && (
-        <div className="link-banner">
-          PLANE LINK LOST
-          {link.ground_link.telemetry_age != null ? ` — no telemetry for ${link.ground_link.telemetry_age.toFixed(0)}s` : ""}
-          {" — controls disabled; onboard autonomy continues"}
-        </div>
-      )}
+      <ReplayBar />
       <div className="body">
         {/* The parameter editor covers the whole body — table plus its detail
             pane need the width, and the side column has nothing to say while
@@ -84,6 +86,7 @@ export default function App() {
                 <ServerPanel />
                 <div className="section-label">Camera</div>
                 <CameraSettings />
+                <ReplayPanel />
               </div>
             )}
           </div>
